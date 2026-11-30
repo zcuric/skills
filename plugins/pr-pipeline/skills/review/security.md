@@ -4,7 +4,7 @@ The review's second agent. It looks only at the security surface of the diff and
 
 ## 1. Depth
 
-Read the changed file list (`git diff --name-only $BASE...HEAD`) and the added lines, and pick one depth. The signals below are judged by reading, not matched by a regex; the hints are examples across stacks, not a complete list. The threat model's `Surface` section (when the profile names one) adds path globs that count as signals at the depth it gives them.
+Pick one depth from the changed file list (the Changed files section of `<criteriaDir>/review-context.md`), the class and the two commands under the table. Do not read the diff here: the agent does. The paths are judged by reading the list, and the hints are examples across stacks, not a complete list; the added-line hints are counted by the first command, and a count above zero fires the signals whose hints it names. When the paths do not settle it, run `standard`: an agent that finds no surface says so in its coverage rows. The threat model's `Surface` section (when the profile names one) adds path globs that count as signals at the depth it gives them.
 
 | Depth | When | Runs |
 | --- | --- | --- |
@@ -25,24 +25,30 @@ Read the changed file list (`git diff --name-only $BASE...HEAD`) and the added l
 | A secret-shaped string on an added line | any | the command below | standard; each hit goes to the agent as a hint |
 
 ```bash
+# added-line hints: prints each hint that appears on an added line, with its count
+git diff -U0 $BASE...HEAD | rg -o -i "^\+.*?(authorize|can\(|PreAuthorize|login_required|AllowAnonymous|skip_before_action|withoutMiddleware|tenant_id|owner_id|unscoped|withoutGlobalScope|raw\(|queryRawUnsafe|request\.all\(\)|pickle\.loads|yaml\.load\(|unserialize\(|redirect\(|dangerouslySetInnerHTML|v-html|innerHTML|cors|SameSite|httpOnly|Set-Cookie|Content-Security-Policy|encrypt|md5|sha1|jwt|verify=False)" -r '$1' | sort | uniq -c
+# secret-shaped strings on added lines
 git diff -U0 $BASE...HEAD | rg -i "^\+.*((api[_-]?key|secret|token|passw(or)?d)\w*[\"']?\s*(:|=|=>)\s*[\"'][^\"' ]{8,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,})"
 ```
 
 **Delta mode** (`since <sha>`): the lane runs again only when the delta itself fires a signal, at the depth the delta's signals give (`sensitive` still forces deep). Otherwise nothing is dispatched and the body line reads `Security: unchanged since <short sha>`.
 
-## 2. The prompt file
+## 2. The prompt
 
-Write `<criteriaDir>/security-prompt.md`:
+The plugin's own agent carries its rules, so its prompt is the review's pointer (`SKILL.md`, The prompt) and four more lines:
 
-1. The body of `agents/security.md` (two directories up from this skill's directory), verbatim: everything after its front matter. The plugin's own agent already carries it, so for that agent the prompt is sections 2 onward; CLI backends and a `securityAgent` override get the whole file.
-2. Branch, base SHA, PR title and body.
-3. The changed file list.
-4. The depth and the signals that fired, with every secret-pattern hit as `path · line text`.
-5. The threat model: the absolute path of its base copy (`<criteriaDir>/rules/<threatModel>`, made as the review prompt's rule files are), or `none: use the defaults`.
-6. The repo rule files, as in the review prompt.
-7. The siblings, one per line as `name · absolute path · contracts yes/no`, or `none`.
-8. On a later round: the security findings already posted, one line each as `path:line · title · open|resolved`.
-9. CLI backends only: the diff, cut as the review prompt's is.
+```markdown
+Read `<criteriaDir>/review-context.md` first, in full. Base SHA: `<base>`. The diff is `git diff <base>...HEAD`.
+
+- Depth: standard. Signals: entry point (`routes/api.php`), egress (`fetch(` ×2).
+- Secret-pattern hits: none.
+- Threat model: `<criteriaDir>/rules/<threatModel>` (its base copy, made by `review-prepare`), or `none: use the defaults`.
+- Siblings: one per line as `name · absolute path · contracts yes/no`, or `none`.
+```
+
+Every secret-pattern hit goes in as `path · line text`. The findings already posted, the rule files and the changed files are in the context file.
+
+CLI backends and a `securityAgent` override read one file. Build `<criteriaDir>/security-prompt.md` with shell redirection: the body of `agents/security.md` (two directories up from this skill's directory; everything after its front matter), then `review-context.md`, then the four lines above, then the diff, cut as the review prompt's is.
 
 ## 3. Dispatch
 
@@ -50,7 +56,7 @@ In the same message as the main reviewer, so the two run in parallel:
 
 | Backend | How it runs | Model and effort |
 | --- | --- | --- |
-| claude | Agent tool, `subagent_type: "pr-pipeline:security"`, prompt = sections 2 onward. With the profile's `securityAgent` set, that agent instead, with the whole file | `standard`: the review's routed model and effort, raised to sonnet · medium when lower. `deep`: opus · high |
+| claude | Agent tool, `subagent_type: "pr-pipeline:security"`, prompt = the pointer and its four lines. With the profile's `securityAgent` set, that agent instead, told to read `<criteriaDir>/security-prompt.md` in full | `standard`: the review's routed model and effort, raised to sonnet · medium when lower. `deep`: opus · high |
 | codex, opencode, custom | the review's command from the backend table, reading `security-prompt.md` in place of `review-prompt.md`, its output kept as `<criteriaDir>/security-<backend>.txt` | `review_model`; at `deep`, the backend's highest effort it maps to |
 
 Parsing, the one re-ask, the `git status` check for opencode and custom, and the fallback to claude work as for the review; a fallback runs `pr-pipeline:security` at the depth's model and effort and records `flag: "Security lane fell back to claude/<model>: <reason>"`. A `securityAgent` whose reply still does not parse falls back the same way.
@@ -61,7 +67,7 @@ Merge the security findings into the main review's by `path:line`: on a collisio
 
 ## 5. Verify
 
-Security findings always go to the separate verifier described under Verify in `SKILL.md`, for every class, with their `attack` in the findings JSON. The votes, drops and held confidences work as they do there.
+Security findings go to the verifier described under Verify in `SKILL.md`, in the same dispatch as every other finding, with their `attack` in the findings JSON. The votes, drops and held confidences work as they do there.
 
 ## 6. The record file
 

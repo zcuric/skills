@@ -214,14 +214,23 @@ test('git branch -m moves the run of the renamed branch, PR and all', async ($, 
   expect(Object.keys(storedRuns(shared))).toEqual(['o/r#feature/new-name'])
 })
 
-test('starting a branch on a different ticket starts a fresh run', async ($, on) => {
+test('a different ticket is refused on a branch with an unfinished run, unless it says replace', async ($, on) => {
   boot(on)
   mock.store(on)
   await $.session.start(START)
   await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/reused', ticket: 'HWEPD-23', prUrl: PR_URL, tier: 'M' })
   await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/reused', stage: 'risk', status: 'done', risk: 'high', backend: 'claude', model: 'opus' })
-  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/reused', ticket: 'HWEPD-24' })
 
+  const refused = await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/reused', ticket: 'HWEPD-24' })
+  expect(refused.deny).toBe(
+    'pr-pipeline: o/r#feature/reused has an unfinished run for HWEPD-23. Start HWEPD-24 on a fresh branch off the base (its own worktree) ' +
+    'and pass that branch as "branch", or pass "replace": true to drop the other run.',
+  )
+  expect((await status($, 'feature/reused')).risk).toBe('high')
+  expect((await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/reused', ticket: 'HWEPD-23' })).deny).toBeUndefined()
+  expect((await status($, 'feature/reused')).risk).toBe('high')
+
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/reused', ticket: 'HWEPD-24', replace: true })
   const run = await status($, 'feature/reused')
   expect(run.ticket).toBe('HWEPD-24')
   expect(run.prUrl).toBeUndefined()
@@ -229,6 +238,20 @@ test('starting a branch on a different ticket starts a fresh run', async ($, on)
   expect(run.risk).toBeUndefined()
   expect(run.models).toBeUndefined()
   expect(run.stages.every((stage: { status: string }) => stage.status === 'pending')).toBe(true)
+})
+
+test('a different ticket starts fresh over a closed run, and on the base branch', async ($, on) => {
+  boot(on)
+  mock.store(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/done', ticket: 'HWEPD-26' })
+  await $.tool.call({ tool: TOOL, action: 'close', branch: 'feature/done' })
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/done', ticket: 'HWEPD-27' })
+  expect((await status($, 'feature/done')).ticket).toBe('HWEPD-27')
+
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'main', ticket: 'HWEPD-28' })
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'main', ticket: 'HWEPD-29' })
+  expect((await status($, 'main')).ticket).toBe('HWEPD-29')
 })
 
 test('an update starts from what another session wrote to the store', async ($, on) => {

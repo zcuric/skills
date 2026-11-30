@@ -1,12 +1,12 @@
 # Stage 5: address
 
-Start once the review is posted and 6b has reported; its result arrives as a notification, so do not poll for it. Defects e2e found are not fixed here: they go back to the e2e run in 6c, after this stage's push.
+Defects e2e found are not fixed here: they go back to the e2e run in 6c, after this stage's push.
 
-Read the threads with `{ action: "pr", fresh: true, detail: "threads" }`: every unresolved thread, with its comments.
+Read the threads with `{ action: "pr", fresh: true, detail: "threads" }`: every unresolved thread, with its comments. The fixes run in one subagent at the route's stage-5 model and effort; it commits and does not push. This session runs the guard check, pushes, replies and records the stage.
 
 ## AI threads
 
-For each: fix it, commit, push, then `{ action: "pr-reply", threadId, body, resolve: true }`. No AI thread stays open: each ends fixed, or resolved with a reason.
+For each: fix it and commit; after the push, `{ action: "pr-reply", threadId, body, resolve: true }`. No AI thread stays open: each ends fixed, or resolved with a reason.
 
 - A finding with an `Also at` line is fixed at every place it names.
 - A finding listed in `<criteriaDir>/security.json` is fixed with a test that fails without the fix: the finding's `attack` as a test, in which its actor is refused.
@@ -15,7 +15,7 @@ For each: fix it, commit, push, then `{ action: "pr-reply", threadId, body, reso
 - A pre-existing finding (`⚪ **[pre-existing · …]**`) is fixed when the fix is a few lines in a file the PR already changes; otherwise reply `Pre-existing; not changed in this PR.`, resolve, and record a `note` a person can turn into a ticket.
 - A finding that a line in the repo's rule files or `REVIEW.md`, or a lint rule, would have prevented gets a `note`: `Prevent at source: <the rule> in <file>`. Do not edit those files in this PR.
 
-Fix the held findings in `<criteriaDir>/review-held.json` too, without a thread.
+Fix the held findings in `<criteriaDir>/review-held.json` too, without a thread, except a `decided` one: the spec settled it (`· left: decided`).
 
 ## A person's threads
 
@@ -30,5 +30,3 @@ A thread from a person is not an AI finding, and the pipeline never resolves it.
 Each thread and each held finding is one `did` that ends with what happened, since this is how the reviewer's noise gets measured: `src/orders/total.ts:42 · fixed`, `· rejected: wrong`, `· rejected: intentional`, `· left: pre-existing`. Collect them and send them as one `did` list on the closing call, with the notes and flags; the stage summary counts them (`4 fixed · 1 rejected`).
 
 Run `lint` and the touched tests before the push. End with `{ action: "pr", fresh: true }`; a failing check or a base that moved is handled as `ci.md` says.
-
-When the review's summary is `lgtm` with no findings and no `held` count (and `review-held.json` is absent or empty) and no person's thread is waiting for an answer, mark this stage `skipped`.

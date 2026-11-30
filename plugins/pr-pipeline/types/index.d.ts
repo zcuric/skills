@@ -163,6 +163,8 @@ export type PipelineRun = {
   criteriaDir?: string
   /** The repo profile's merge method, set by the profile action; the pane's Merge button prefers it */
   mergeMethod?: MergeMethod
+  /** The repo profile's label map, set by the profile action; review-post swaps the AI labels from it */
+  labels?: ProfileLabels
   /** The guarded files the branch already changed at the run's first profile call: a person's, never reverted by the run */
   guardedAtStart?: string[]
   /** Set when the PR was first seen MERGED; the run closes itself five minutes later */
@@ -241,6 +243,11 @@ export type Detail = 'summary' | 'threads' | 'full' | 'guard'
 
 export type PipelineAction =
   | 'start' | 'stage' | 'link' | 'unlink' | 'status' | 'pr' | 'pr-reply' | 'pr-resolve' | 'settings' | 'profile' | 'close'
+  | 'batch' | 'strip' | 'review-prepare' | 'review-post'
+
+export type CriterionInput = { criterion: string; met: Met; evidence?: string }
+
+export type ReviewVerdict = 'lgtm' | 'changes_requested'
 
 export type ProfileLabels = {
   typeBug: string | null
@@ -285,6 +292,8 @@ export type PipelineToolInput = {
   branch?: string
   repo?: string
   ticket?: string
+  /** start: drop another ticket's unfinished run on the same branch */
+  replace?: boolean
   ticketUrl?: string
   tracker?: Tracker
   title?: string
@@ -321,6 +330,16 @@ export type PipelineToolInput = {
   save?: boolean
   /** stage: the commit a done review, acceptance or proof judged; defaults to the PR head */
   sha?: string
+  /** stage: criteria applied in order, as that many single criterion calls */
+  criteria?: CriterionInput[]
+  /** stage: links attached in order, as that many link calls */
+  links?: StageLink[]
+  /** batch: tool inputs run in order; each inherits the outer branch */
+  calls?: PipelineToolInput[]
+  /** review-prepare: delta mode, the commit the review starts after */
+  since?: string
+  /** review-post */
+  verdict?: ReviewVerdict
 }
 
 declare module 'claude-code' {

@@ -3,6 +3,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type {
   Criterion,
+  CriterionInput,
   Detail,
   Met,
   PipelineAction,
@@ -13,6 +14,7 @@ import type {
   PrSnapshot,
   PrState,
   PrThread,
+  ReviewVerdict,
   Risk,
   Runs,
   Stage,
@@ -25,11 +27,14 @@ import type {
 import { currentBranch, git, parsePrUrl, prHeadRef, prHeadSha, prPageUrl, replyToThread, resolveThread } from './github'
 import { failedChecks, prRefOf, refreshPr, schedulePrRefresh } from './pr'
 import { resolveProfile } from './profile'
-import type { ProfileResult } from './profile'
+import type { ProfileOutcome, ProfileResult } from './profile'
+import { eventConflict, parseReviewFile, postReview, prepareReview, swapLabels } from './review'
+import { STRIP_STAGES, writeStrip } from './strip'
+import type { StripOutcome } from './strip'
 import {
-  BACKENDS, CLAUDE_MODELS, EFFORTS, STAGES, TRACKERS, addSessionKey, changeRun, closeRun, ensureHarnesses, followStoreOnce, freshRun,
-  isOpenRun, isStageId, openPane, pipelineOptions, rekeyRun, repoFor, resolveRun, runKey, runKeyOf, shortModel, stageLabel, watchPr,
-  writeConfig,
+  BACKENDS, CLAUDE_MODELS, EFFORTS, STAGES, TRACKERS, addSessionKey, branchOfKey, changeRun, closeRun, ensureHarnesses, followStoreOnce,
+  freshRun, isOpenRun, isStageId, isTrunk, openPane, pipelineOptions, rekeyRun, repoFor, resolveRun, runCheckout, runKey, runKeyOf,
+  shortModel, stageLabel, watchPr, worktreeOf, writeConfig,
 } from './runs'
 import type { ResolvedRun } from './runs'
 
@@ -38,9 +43,13 @@ const selectedKey = atom({ plugin: 'pr-pipeline', key: 'selectedKey' } as const,
 const openStage = atom({ plugin: 'pr-pipeline', key: 'openStage' } as const, null as StageId | null)
 const prStates = atom({ plugin: 'pr-pipeline', key: 'pr' } as const, {} as Record<string, PrState>)
 
-const ACTIONS: readonly PipelineAction[] = ['start', 'stage', 'link', 'unlink', 'status', 'pr', 'pr-reply', 'pr-resolve', 'settings', 'profile', 'close']
+const ACTIONS: readonly PipelineAction[] = [
+  'start', 'stage', 'link', 'unlink', 'status', 'pr', 'pr-reply', 'pr-resolve', 'settings', 'profile', 'close',
+  'batch', 'strip', 'review-prepare', 'review-post',
+]
 const READ_ONLY: readonly PipelineAction[] = ['status', 'pr', 'settings', 'profile']
-const RUN_ONLY: readonly PipelineAction[] = ['stage', 'link', 'unlink']
+const RUN_ONLY: readonly PipelineAction[] = ['stage', 'link', 'unlink', 'strip', 'review-prepare', 'review-post']
+const VERDICTS: readonly ReviewVerdict[] = ['lgtm', 'changes_requested']
 const STATUSES: readonly StageStatus[] = ['pending', 'running', 'done', 'failed', 'skipped']
 const ENDINGS: readonly StageStatus[] = ['done', 'failed', 'skipped']
 const TIERS: readonly Tier[] = ['S', 'M', 'L']
@@ -81,6 +90,37 @@ const withCriterion = (criteria: Criterion[], criterion: Criterion): Criterion[]
     ? criteria.map(known => (known.text === criterion.text ? criterion : known))
     : [...criteria, criterion]
 
+/** The run with `link` on the stage; a PR page from the run's repo becomes its PR when it has none, or on the pr stage. */
+const linkedRun = (existing: PipelineRun, stageId: StageId, link: StageLink): PipelineRun => {
+  const linkedPrUrl = PR_PAGE.test(link.href) ? repairedPrUrl(link.href) ?? link.href : undefined
+  const linkedSlug = parsePrUrl(link.href)?.slug
+  const isRunRepo = existing.repo === undefined || linkedSlug?.toLowerCase() === existing.repo.toLowerCase()
+  const isAdopted = linkedPrUrl !== undefined && isRunRepo && (existing.prUrl === undefined || stageId === 'pr')
+  return withStage({ ...existing, prUrl: isAdopted ? linkedPrUrl : existing.prUrl }, stageId, stage => withLink(stage, link))
+}
+
+const criterionOf = (input: CriterionInput): Criterion =>
+  ({ text: input.criterion, met: input.met, ...(input.evidence !== undefined ? { evidence: input.evidence } : {}) })
+
+const isCriterionInput = (value: unknown): value is CriterionInput => {
+  const record = (typeof value === 'object' && value !== null ? value : {}) as Record<string, unknown>
+  return typeof record.criterion === 'string' && record.criterion !== '' && METS.includes(record.met as Met) &&
+    (record.evidence === undefined || typeof record.evidence === 'string')
+}
+
+const isLinkInput = (value: unknown): value is StageLink => {
+  const record = (typeof value === 'object' && value !== null ? value : {}) as Record<string, unknown>
+  return typeof record.href === 'string' && record.href !== '' && (record.label === undefined || typeof record.label === 'string')
+}
+
+const stripText = (outcome: StripOutcome | null): string | null => {
+  if (outcome === null) return null
+  if (outcome.status === 'updated') return 'Strip updated.'
+  if (outcome.status === 'unchanged') return 'Strip unchanged.'
+  if (outcome.status === 'failed') return `Strip not updated: ${outcome.error}.`
+  return 'Strip not updated: no pipeline-status markers in the PR body.'
+}
+
 /** A percentage; a fraction below 1 is a ratio sent by mistake. */
 const isPercent = (value: unknown): boolean =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 && !(value > 0 && value < 1)
@@ -96,6 +136,9 @@ const stageModel = (input: PipelineToolInput, known: StageModel | undefined): St
 }
 
 const isOpenStage = (stage: Stage): boolean => stage.status === 'pending' || stage.status === 'running'
+
+/** Earlier stages a stage starts beside: e2e beside the review and its fixes, merge risk beside the acceptance check. */
+const STARTS_BESIDE: Partial<Record<StageId, readonly StageId[]>> = { verify: ['review', 'address'], risk: ['acceptance'] }
 
 const stageList = (stages: Stage[]): string => stages.map(stage => `${stage.id} (${stage.status})`).join(', ')
 
@@ -264,26 +307,120 @@ async function verdictSha($: EngineInterface, input: PipelineToolInput, run: Pip
   if (input.sha !== undefined) return input.sha
   const ref = prRefOf(run)
   if (ref !== null) return prHeadSha($, ref, run.cwd)
-  const head = await git($, ['rev-parse', 'HEAD'], run.cwd)
+  const head = await git($, ['rev-parse', 'HEAD'], await runCheckout($, run))
   const sha = head.ok ? head.stdout.trim() : ''
   return SHA.test(sha) ? sha : null
 }
 
-async function profileAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
+/** Resolves the run's profile against its PR base and keeps the criteria dir, merge method, labels and first guarded set on the run. */
+async function applyProfile($: EngineInterface, key: string, run: PipelineRun, save: boolean): Promise<ProfileOutcome> {
   const prBase = prRefOf(run) === null ? '' : (await refreshPr($, key))?.snapshot?.baseRefName ?? ''
-  const resolved = await resolveProfile($, run, { save: input.save === true, ...(prBase !== '' ? { prBase } : {}) })
-  if (!resolved.ok) return deny(resolved.error)
+  const resolved = await resolveProfile($, run, { save, ...(prBase !== '' ? { prBase } : {}) })
+  if (!resolved.ok) return resolved
   const { criteriaDir, profile, changedGuarded } = resolved.result
   const guardedAtStart = run.guardedAtStart ?? changedGuarded
   await changeRun($, key, existing => ({
     ...existing,
     criteriaDir,
     mergeMethod: profile.mergeMethod,
+    labels: profile.labels,
     ...(guardedAtStart !== undefined ? { guardedAtStart: existing.guardedAtStart ?? guardedAtStart } : {}),
   }))
   const newGuarded = changedGuarded !== undefined && guardedAtStart !== undefined ? changedGuarded.filter(path => !guardedAtStart.includes(path)) : undefined
-  const answer = { ...resolved.result, ...(newGuarded !== undefined ? { newGuarded } : {}) }
-  return { result: JSON.stringify(input.detail === 'guard' ? guardAnswer(answer) : answer) }
+  return { ok: true, result: { ...resolved.result, ...(newGuarded !== undefined ? { newGuarded } : {}) } }
+}
+
+async function profileAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
+  const resolved = await applyProfile($, key, run, input.save === true)
+  if (!resolved.ok) return deny(resolved.error)
+  return { result: JSON.stringify(input.detail === 'guard' ? guardAnswer(resolved.result) : resolved.result) }
+}
+
+async function stripAnswer($: EngineInterface, run: PipelineRun): Promise<ToolAnswer> {
+  const ref = prRefOf(run)
+  if (ref === null) return deny('this run has no PR.')
+  const outcome = await writeStrip($, run, ref)
+  if (outcome.status === 'failed') return deny(`strip not updated: ${outcome.error}`)
+  return { result: JSON.stringify({ strip: outcome.status, ...(outcome.line !== undefined ? { line: outcome.line } : {}) }) }
+}
+
+async function reviewPrepareAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
+  const ref = prRefOf(run)
+  if (ref === null) return deny('this run has no PR.')
+  if (input.since !== undefined && !SHA.test(input.since)) return deny('"since" must be a commit sha (7 to 40 hex characters).')
+  const state = await refreshPr($, key, { fresh: true, reason: 'tool' })
+  const resolved = await applyProfile($, key, run, false)
+  if (!resolved.ok) return deny(resolved.error)
+  const cwd = await runCheckout($, run)
+  const top = await git($, ['rev-parse', '--show-toplevel'], cwd)
+  const root = top.ok && top.stdout.trim() !== '' ? top.stdout.trim() : cwd
+  const prepared = await prepareReview($, {
+    branch: run.branch,
+    root,
+    criteriaDir: resolved.result.criteriaDir,
+    profile: resolved.result.profile,
+    baseRef: resolved.result.baseRef,
+    since: input.since,
+    ref,
+    cwd,
+    threads: state?.snapshot?.threads ?? [],
+  })
+  const missing = [...prepared.missing, ...(state?.snapshot === undefined ? [`review threads: ${state?.error ?? 'PR not fetched'}`] : [])]
+  return { result: JSON.stringify({ ...prepared, missing }) }
+}
+
+async function reviewPostAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
+  const ref = prRefOf(run)
+  if (ref === null) return deny('this run has no PR.')
+  const verdict = input.verdict
+  if (verdict === undefined || !VERDICTS.includes(verdict)) return deny(`"verdict" must be one of ${VERDICTS.join(', ')}.`)
+  if (run.criteriaDir === undefined) return deny('the run has no criteriaDir: call profile or review-prepare first.')
+  const review = parseReviewFile(await $.fs.read(`${run.criteriaDir}/review.json`).catch(() => null))
+  if (typeof review === 'string') return deny(review)
+  const conflict = eventConflict(review.event, verdict)
+  if (conflict !== null) return deny(conflict)
+  const posted = await postReview($, ref, run.cwd, review, run.pr?.headSha)
+  if ('error' in posted) return deny(`review not posted: ${posted.error}`)
+  const labels = run.labels ?? (await applyProfile($, key, run, false).then(resolved => (resolved.ok ? resolved.result.profile.labels : undefined)))
+  const onPr = labels === undefined ? null : (await refreshPr($, key, { fresh: true, reason: 'tool' }))?.snapshot?.labels ?? null
+  const swapped = labels === undefined ? { error: 'no profile labels' } : await swapLabels($, ref, run.cwd, labels, verdict, onPr)
+  if (posted.url !== '') {
+    await changeRun($, key, existing => linkedRun(existing, 'review', { label: 'AI review', href: posted.url }))
+  }
+  await refreshPr($, key, { fresh: true, reason: 'tool' })
+  return { result: JSON.stringify({ ...posted, labels: swapped }) }
+}
+
+type BatchEntry = string | unknown
+
+const batchEntry = (result: string): BatchEntry => {
+  try {
+    return JSON.parse(result) as unknown
+  } catch {
+    return result
+  }
+}
+
+async function batchAnswer($: EngineInterface, input: PipelineToolInput, options: PipelineOptions): Promise<ToolAnswer> {
+  const calls = input.calls
+  if (!Array.isArray(calls) || calls.length === 0) return deny('"batch" needs "calls", a non-empty list of tool inputs.')
+  const nested = calls.findIndex(call => typeof call === 'object' && call !== null && call.action === 'batch')
+  if (nested >= 0) return deny(`"batch" cannot nest: calls[${nested}] is a batch.`)
+  const results: BatchEntry[] = []
+  for (const [at, call] of calls.entries()) {
+    const stop = (reason: string): ToolAnswer => ({ result: JSON.stringify({ stopped: { at, reason }, ran: at, results }) })
+    if (typeof call !== 'object' || call === null) return stop('not a tool input')
+    const inherited = call.branch === undefined && input.branch !== undefined ? { ...call, branch: input.branch } : call
+    let answer: ToolAnswer
+    try {
+      answer = await handleTool($, inherited, options)
+    } catch (error) {
+      return stop(error instanceof Error ? error.message : String(error))
+    }
+    if ('deny' in answer) return stop(answer.deny)
+    results.push(batchEntry(answer.result))
+  }
+  return { result: JSON.stringify({ ran: calls.length, results }) }
 }
 
 async function threadAnswer($: EngineInterface, input: PipelineToolInput, key: string): Promise<ToolAnswer> {
@@ -309,6 +446,7 @@ async function threadAnswer($: EngineInterface, input: PipelineToolInput, key: s
 
 export async function handleTool($: EngineInterface, input: PipelineToolInput, options: PipelineOptions): Promise<ToolAnswer> {
   if (!ACTIONS.includes(input.action)) return deny(`"action" must be one of ${ACTIONS.join(', ')}.`)
+  if (input.action === 'batch') return batchAnswer($, input, options)
   const detailDenied = detailRefusal(input)
   if (detailDenied !== null) return deny(detailDenied)
   if (input.action === 'settings') return settingsAnswer($, input, options)
@@ -352,6 +490,9 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
   }
   if (input.action === 'pr-reply' || input.action === 'pr-resolve') return threadAnswer($, input, key)
   if (input.action === 'profile') return profileAnswer($, input, key, before)
+  if (input.action === 'strip') return stripAnswer($, before)
+  if (input.action === 'review-prepare') return reviewPrepareAnswer($, input, key, before)
+  if (input.action === 'review-post') return reviewPostAnswer($, input, key, before)
 
   const prUrl = repairedPrUrl(input.prUrl)
   if (!isStageId(input.stage)) return deny(`"stage" must be one of ${STAGES.map(s => s.id).join(', ')}.`)
@@ -360,13 +501,7 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
   if (input.action === 'link') {
     if (!input.href) return deny('"link" needs href.')
     const link: StageLink = { label: input.label ?? input.href, href: input.href }
-    const linkedPrUrl = PR_PAGE.test(link.href) ? repairedPrUrl(link.href) ?? link.href : undefined
-    const linkedSlug = parsePrUrl(link.href)?.slug
-    const run = await changeRun($, key, existing => {
-      const isRunRepo = existing.repo === undefined || linkedSlug?.toLowerCase() === existing.repo.toLowerCase()
-      const isAdopted = linkedPrUrl !== undefined && isRunRepo && (existing.prUrl === undefined || stageId === 'pr')
-      return withStage({ ...existing, prUrl: isAdopted ? linkedPrUrl : existing.prUrl }, stageId, stage => withLink(stage, link))
-    })
+    const run = await changeRun($, key, existing => linkedRun(existing, stageId, link))
     await update($, selectedKey, () => key)
     if (run.prUrl !== before?.prUrl) await schedulePrRefresh($, key, 2_000)
     return { result: `Linked ${link.label} to ${stageId}.` }
@@ -383,6 +518,12 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
   if (input.criterion !== undefined && (input.met === undefined || !METS.includes(input.met))) {
     return deny('a "criterion" needs "met" yes, partial or no.')
   }
+  if (input.criteria !== undefined && (!Array.isArray(input.criteria) || !input.criteria.every(isCriterionInput))) {
+    return deny('"criteria" must be a list of { criterion, met: yes|partial|no, evidence? }.')
+  }
+  if (input.links !== undefined && (!Array.isArray(input.links) || !input.links.every(isLinkInput))) {
+    return deny('"links" must be a list of { label?, href }.')
+  }
   const status = input.status
   const did = entries(input.did)
   const flags = entries(input.flag)
@@ -390,9 +531,12 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
   const criterion: Criterion | undefined = input.criterion !== undefined && input.met !== undefined
     ? { text: input.criterion, met: input.met, ...(input.evidence !== undefined ? { evidence: input.evidence } : {}) }
     : undefined
+  const criteria = [...(criterion ? [criterion] : []), ...(input.criteria ?? []).map(criterionOf)]
+  const links = (input.links ?? []).map(link => ({ label: link.label ?? link.href, href: link.href }))
   const beforeStatus = before.stages.find(stage => stage.id === stageId)?.status
   const stillOpen = status === 'running'
-    ? before.stages.slice(0, STAGES.findIndex(meta => meta.id === stageId)).filter(isOpenStage)
+    ? before.stages.slice(0, STAGES.findIndex(meta => meta.id === stageId))
+      .filter(stage => isOpenStage(stage) && !(STARTS_BESIDE[stageId] ?? []).includes(stage.id))
     : []
   const stamped = await withSessionModel($, input)
   const isVerdict = status === 'done' && VERDICT_STAGES.includes(stageId) && (beforeStatus !== 'done' || input.sha !== undefined)
@@ -403,7 +547,7 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
     const model = stageModel(stamped, existing.models?.[stageId])
     const restarted = (stage: Stage): Stage =>
       ({ ...stage, summary: undefined, confidence: undefined, finishedAt: undefined, attempt: (stage.attempt ?? 1) + 1 })
-    return withStage({
+    const staged = withStage({
       ...existing,
       ticket: input.ticket ?? existing.ticket,
       prUrl: prUrl ?? existing.prUrl,
@@ -426,10 +570,11 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
         did: [...stage.did, ...did],
         flags: [...stage.flags, ...flags],
         notes: [...stage.notes, ...notes],
-        criteria: criterion ? withCriterion(stage.criteria, criterion) : stage.criteria,
+        criteria: criteria.reduce(withCriterion, stage.criteria),
         headSha: headSha ?? stage.headSha,
       }
     })
+    return links.reduce((linked, link) => linkedRun(linked, stageId, link), staged)
   })
   await update($, selectedKey, () => key)
 
@@ -443,16 +588,28 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
     $.ui.toast(`Pipeline done: ${run.branch} is ready for human review`)
   }
 
-  const appended = [counted('did', did.length), counted('flag', flags.length), counted('note', notes.length), criterion ? 'criterion' : null]
-    .filter((part): part is string => part !== null)
+  const ref = prRefOf(run)
+  const isStripClose = status !== undefined && ENDINGS.includes(status) && STRIP_STAGES.includes(stageId) && ref !== null
+  const strip = isStripClose ? await writeStrip($, run, ref).catch(error => ({ status: 'failed' as const, error: String(error) })) : null
+
+  const appended = [
+    counted('did', did.length), counted('flag', flags.length), counted('note', notes.length),
+    criteria.length === 0 ? null : criteria.length === 1 ? 'criterion' : `${criteria.length} criteria`,
+    links.length === 0 ? null : links.length === 1 ? 'link' : `${links.length} links`,
+  ].filter((part): part is string => part !== null)
   const tail = appended.length > 0 ? ` (+${appended.join(', ')})` : ''
   const warnings = [
-    isUnstartedEnd ? '(no running call was recorded)' : null,
+    isUnstartedEnd && stageId !== 'pr' ? '(no running call was recorded)' : null,
     stillOpen.length > 0 ? `Still open before this: ${stageList(stillOpen)} — close or skip them.` : null,
+    stripText(strip),
   ].filter((line): line is string => line !== null)
   const at = headSha !== null ? ` (at ${headSha.slice(0, 7)})` : ''
   return { result: [`Stage ${stageId} ${status ?? 'updated'}${input.summary ? `: ${input.summary}` : ''}${at}${tail}.`, ...warnings].join(' ') }
 }
+
+/** A run still being driven: open, not merged, not a PR followed without a run, and its proof not done. */
+const isUnfinished = (run: PipelineRun): boolean =>
+  isOpenRun(run) && run.mergedAt === undefined && run.prOnly !== true && run.stages.find(stage => stage.id === 'proof')?.status !== 'done'
 
 async function startAnswer(
   $: EngineInterface,
@@ -464,6 +621,13 @@ async function startAnswer(
   const { key } = resolved
   const prUrl = repairedPrUrl(input.prUrl)
   const isNewTicket = before?.ticket !== undefined && input.ticket !== undefined && input.ticket !== before.ticket
+  if (isNewTicket && isUnfinished(before) && !isTrunk(before.branch) && input.replace !== true) {
+    return deny(
+      `${key} has an unfinished run for ${before.ticket}. Start ${input.ticket} on a fresh branch off the base (its own worktree) ` +
+      'and pass that branch as "branch", or pass "replace": true to drop the other run.',
+    )
+  }
+  const checkout = (await worktreeOf($, branchOfKey(key), resolved.cwd)) ?? resolved.cwd
   // Starting a closed run reopens it; a merged PR closes it again five minutes after the next fetch.
   const run = await changeRun($, key, ({ closedAt: _closedAt, mergedAt: _mergedAt, prOnly: _prOnly, ...kept }) => {
     const existing = isNewTicket ? freshRun(key, now) : kept
@@ -477,7 +641,7 @@ async function startAnswer(
       tier: input.tier ?? existing.tier,
       repo: (input.repo ? resolved.repo?.slug : undefined) ?? existing.repo ?? resolved.repo?.slug,
       host: existing.host ?? resolved.repo?.host,
-      cwd: resolved.cwd,
+      cwd: checkout,
     }
   }, { create: true })
   if (isNewTicket) await update($, prStates, all => Object.fromEntries(Object.entries(all).filter(([known]) => known !== key)))
@@ -605,7 +769,8 @@ export async function afterBash($: EngineInterface, command: string, stdout: str
 
 export const TOOL_DESCRIPTION =
   'Records progress of the PR pipeline the pr-pipeline:run skill drives, keyed by repo and branch. ' +
-  'action "start" opens a run (ticket, ticketUrl, tracker, title, repo, tier S|M|L, prUrl). ' +
+  'action "start" opens a run (ticket, ticketUrl, tracker, title, repo, tier S|M|L, prUrl); ' +
+  'it refuses to replace another ticket\'s unfinished run on the same non-base branch unless "replace" is true. ' +
   'action "stage" sets one stage (enhance, implement, pr, review, address, verify, acceptance, risk, proof) ' +
   'to a status (running, done, failed, skipped) with a one-line summary; "running" on a finished stage starts its next attempt. ' +
   'It appends "did" (what was done), "flag" (a warning a developer must see), "note" (a decision), each a string or a list, ' +
@@ -630,7 +795,14 @@ export const TOOL_DESCRIPTION =
   'A review, acceptance or proof set to done records the commit it judged: "sha", else the PR head, else HEAD. ' +
   'action "close" closes the run. action "status" returns the run with each stage cut to status, verdict, flags and counts; "detail": "full" returns it whole. ' +
   'Only "start" creates a run; a PR followed without one (prOnly) takes "status", "pr", "pr-reply", "pr-resolve" and "close" until "start" turns it into a run. ' +
-  'Every other action needs a run, and "proof" cannot be done while another stage is pending or running.'
+  'Every other action needs a run, and "proof" cannot be done while another stage is pending or running. ' +
+  'A "stage" call also takes "criteria" [{criterion, met, evidence?}] and "links" [{label, href}], applied as that many criterion and link calls. ' +
+  'Closing review, verify, acceptance, risk or proof on a run with a PR rebuilds the PR body\'s pipeline-status strip; action "strip" does it on demand. ' +
+  'action "batch" runs "calls" (tool inputs, each inheriting "branch") in order and stops at the first refusal: { ran, results, stopped?: { at, reason } }; batches do not nest. ' +
+  'action "review-prepare" ("since"?: a sha for a delta review) writes <criteriaDir>/review-context.md and copies the rule files from the base into <criteriaDir>/rules: ' +
+  '{ context, base, files, rules, round, diffBytes, diffLines, missing }. ' +
+  'action "review-post" (verdict lgtm|changes_requested) posts <criteriaDir>/review.json as one review, links the findings table to the comments and swaps the AI labels: ' +
+  '{ url, event, comments, linked, refused, downgraded?, labels }.'
 
 export const INPUT_SCHEMA = {
   type: 'object',
@@ -643,6 +815,7 @@ export const INPUT_SCHEMA = {
     tracker: { type: 'string', enum: [...TRACKERS] },
     title: { type: 'string' },
     prUrl: { type: 'string' },
+    replace: { type: 'boolean', description: 'start: drop another ticket\'s unfinished run on this branch' },
     tier: { type: 'string', enum: [...TIERS], description: 'Difficulty tier from triage' },
     risk: { type: 'string', enum: [...RISKS], description: 'Merge risk verdict' },
     stage: { type: 'string', enum: STAGES.map(stage => stage.id) },
@@ -667,6 +840,23 @@ export const INPUT_SCHEMA = {
     detail: { type: 'string', enum: [...DETAILS], description: 'status, pr: summary (default) or full; pr: threads; profile: guard' },
     save: { type: 'boolean', description: 'profile: write a discovered profile as .pr-pipeline.json' },
     sha: { type: 'string', description: 'stage: the commit a done review, acceptance or proof judged; defaults to the PR head' },
+    criteria: {
+      type: 'array',
+      description: 'stage: criteria applied in order',
+      items: {
+        type: 'object',
+        properties: { criterion: { type: 'string' }, met: { type: 'string', enum: [...METS] }, evidence: { type: 'string' } },
+        required: ['criterion', 'met'],
+      },
+    },
+    links: {
+      type: 'array',
+      description: 'stage: links attached in order',
+      items: { type: 'object', properties: { label: { type: 'string' }, href: { type: 'string' } }, required: ['href'] },
+    },
+    calls: { type: 'array', items: { type: 'object' }, description: 'batch: tool inputs run in order' },
+    since: { type: 'string', description: 'review-prepare: review only the commits after this sha' },
+    verdict: { type: 'string', enum: [...VERDICTS], description: 'review-post' },
     set: {
       type: 'object',
       description: 'settings: fields to write',

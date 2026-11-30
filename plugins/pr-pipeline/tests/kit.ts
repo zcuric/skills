@@ -2,8 +2,8 @@ import { mock } from 'claude-code/testing'
 import type { MockClock } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-export type Answer = { exitCode?: number; stdout?: string; stderr?: string } | { reject: string }
-export type Route = readonly [prefix: readonly string[], answer: Answer | ((argv: readonly string[]) => Answer)]
+export type Answer = { exitCode?: number; stdout?: string; stderr?: string; isStdoutTruncated?: boolean } | { reject: string }
+export type Route = readonly [prefix: readonly string[], answer: Answer | ((argv: readonly string[], stdin?: string, cwd?: string) => Answer)]
 
 export const TOOL = 'mcp__pr-pipeline__pipeline'
 export const START = { cwd: '/repo', surface: 'desktop', isInteractive: true } as const
@@ -31,7 +31,7 @@ export function fakeProcess(on: On, table: readonly Route[]): string[][] {
     const route = table.find(([prefix]) => prefix.every((part, at) => argv[at] === part))
     const answer: Answer = route === undefined
       ? { exitCode: 1, stderr: `no fake for ${argv.join(' ')}` }
-      : typeof route[1] === 'function' ? route[1](argv) : route[1]
+      : typeof route[1] === 'function' ? route[1](argv, e.init?.stdin, e.init?.cwd) : route[1]
     if ('reject' in answer) return { deny: answer.reject }
     return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false, ...answer } }
   })
@@ -160,6 +160,7 @@ export type PrWorld = { view: Record<string, unknown>; threads: unknown[] }
 /** `gh pr view` and the threads query read `world` at call time, so a test can change the PR between fetches. */
 export const prRoutes = (world: PrWorld): Route[] => [
   [['gh', 'pr', 'view'], () => ({ stdout: JSON.stringify(world.view) })],
+  [['gh', 'api', 'repos/o/r/pulls/42'], () => ({ stdout: JSON.stringify(world.view) })],
   [['gh', 'api', 'graphql'], argv => argv.some(part => part.startsWith('query=mutation'))
     ? { stdout: '{}' }
     : { stdout: JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: world.threads } } } } }) }],

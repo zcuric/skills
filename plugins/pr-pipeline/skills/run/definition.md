@@ -82,6 +82,6 @@ Post `<criteriaDir>/definition-notes.md` as a ticket comment headed "Pipeline de
 
 - **Build as proposed.** The notes' Criteria go into `<criteriaDir>/acceptance.md` marked `(derived)`. The readings not taken go under the spec's **Stays as it is**, each default taken under **Decisions** marked `(assumed)`, and the design under the spec's **Design** section (`spec-format.md`). Record `note: "Definition confirmed: <the reading, in a few words>"`.
 - **Stop here.** Close stage 1 `failed` with summary `Stopped: ticket needs product definition` (or `needs a design`, or both) and end the turn. The notes are on the ticket for whoever defines it; `/pipeline` on the ticket again starts over.
-- **Nothing can be asked** (the CLI under `-p`, an event-driven turn): build as proposed and record `flag: "Definition assumed, nobody confirmed it; see Pipeline definition notes"`. That flag makes stage 9's human look yes.
+- **Nothing can be asked** (an event-driven turn, `stage-1.md`): build as proposed and record `flag: "Definition assumed, nobody confirmed it; see Pipeline definition notes"`. That flag makes stage 9's human look yes.
 
 The implementer's brief names `<criteriaDir>/definition-notes.md` as a file to read after the spec whenever it exists.

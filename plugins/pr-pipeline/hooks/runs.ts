@@ -18,7 +18,7 @@ import type {
   StageModel,
   Tracker,
 } from '../types'
-import { currentBranch, detectHarnesses, openPrOfCheckout, repoRef } from './github'
+import { currentBranch, detectHarnesses, git, openPrOfCheckout, repoRef } from './github'
 
 /** Before one key per run, every run sat under this one key. */
 const LEGACY_STORE_KEY = 'runs'
@@ -57,6 +57,8 @@ const HARNESS_TTL_MS = 10 * 60_000
 const SESSION_TTL_MS = 30 * DAY_MS
 const CWD_LOOK_MS = 5 * 60_000
 const TRUNKS = ['main', 'master']
+
+export const isTrunk = (branch: string): boolean => TRUNKS.includes(branch)
 
 const runs = atom({ plugin: 'pr-pipeline', key: 'runs' } as const, {} as Runs)
 const selectedKey = atom({ plugin: 'pr-pipeline', key: 'selectedKey' } as const, null as string | null)
@@ -286,6 +288,22 @@ const canonicalSlug = (slug: string, all: Runs, detected: RepoRef | null): strin
   const known = Object.keys(all).map(repoOfKey).find(one => one?.toLowerCase() === lower)
   if (known !== undefined) return known
   return detected?.slug.toLowerCase() === lower ? detected.slug : slug
+}
+
+/** The worktree that has `branch` checked out, from `git worktree list --porcelain` run in `cwd`; null when none does. */
+export async function worktreeOf($: EngineInterface, branch: string, cwd: string): Promise<string | null> {
+  const listed = await git($, ['worktree', 'list', '--porcelain'], cwd)
+  if (!listed.ok) return null
+  const held = listed.stdout.split(/\n\s*\n/).find(block => block.split('\n').includes(`branch refs/heads/${branch}`))
+  const path = held?.split('\n').find(line => line.startsWith('worktree '))?.slice('worktree '.length).trim()
+  return path === undefined || path === '' ? null : path
+}
+
+/** Where every git read for a run happens: `run.cwd` while it has the branch out, else the worktree that does, else `run.cwd` or the session cwd. */
+export async function runCheckout($: EngineInterface, run: Pick<PipelineRun, 'branch' | 'cwd'>): Promise<string> {
+  const fallback = run.cwd ?? (await $.session.cwd())
+  if (run.cwd !== undefined && (await currentBranch($, run.cwd)) === run.branch) return run.cwd
+  return (await worktreeOf($, run.branch, fallback)) ?? fallback
 }
 
 export type ResolvedRun = { key: string; repo: RepoRef | null; cwd: string }

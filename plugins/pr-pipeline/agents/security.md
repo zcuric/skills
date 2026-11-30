@@ -15,6 +15,7 @@ Rules:
 - A finding you did not trace in the code is not a finding. Open every cited file at the cited line.
 - A secret-shaped string the prompt lists is a lead, not a finding: open the line and decide.
 - When the prompt lists security findings already posted on this PR, do not report them again unless the diff brought the defect back.
+- What the Settled in the spec section decides is not a finding; when one looks wrong, raise it as a question.
 
 ## Method
 

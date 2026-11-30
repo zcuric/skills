@@ -18,7 +18,7 @@ test('a done review records the PR head it judged', async ($, on) => {
   await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/sha', prUrl: PR_URL })
 
   const done = await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/sha', stage: 'review', status: 'done', summary: 'lgtm' })
-  expect(done.result).toBe('Stage review done: lgtm (at aaaaaaa). (no running call was recorded)')
+  expect(done.result).toBe('Stage review done: lgtm (at aaaaaaa). (no running call was recorded) Strip not updated: no pipeline-status markers in the PR body.')
   expect((await stageOf($, 'feature/sha', 'review')).headSha).toBe(sha('a'))
   expect(ran(calls, 'gh', 'pr', 'view').some(argv => argv.join(' ').endsWith('--json headRefOid'))).toBe(true)
 
@@ -40,6 +40,25 @@ test('without a PR the verdict takes HEAD of the checkout, and an unknown head l
   const ended = await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/local', stage: 'acceptance', status: 'done' })
   expect(ended.result).toBe('Stage acceptance done. (no running call was recorded)')
   expect((await stageOf($, 'feature/local', 'acceptance')).headSha).toBeUndefined()
+})
+
+test('a run whose branch is checked out in another worktree is judged at that worktree\'s HEAD', async ($, on) => {
+  let worktrees = 'worktree /repo\nHEAD 1111111\nbranch refs/heads/feature/current\n'
+  boot(on, [
+    [['git', 'worktree', 'list', '--porcelain'], () => ({ stdout: worktrees })],
+    [['git', 'rev-parse', 'HEAD'], (_argv, _stdin, cwd) => ({ stdout: `${sha(cwd === '/wt' ? 'e' : 'f')}\n` })],
+  ])
+  mock.store(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/elsewhere' })
+  worktrees += '\nworktree /wt\nHEAD 2222222\nbranch refs/heads/feature/elsewhere\n'
+
+  await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/elsewhere', stage: 'review', status: 'done' })
+  expect((await stageOf($, 'feature/elsewhere', 'review')).headSha).toBe(sha('e'))
+
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/elsewhere' })
+  const run = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: 'feature/elsewhere', detail: 'full' })).result))
+  expect(run.cwd).toBe('/wt')
 })
 
 test('commits after the AI review raise a stale row whose press asks for a delta review', async ($, on) => {

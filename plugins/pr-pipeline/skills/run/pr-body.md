@@ -22,7 +22,7 @@ The body stage 3 writes. With `prBody: "visual-pr"` it is for a reader who skims
 - [ ] <how a reviewer verifies it, as steps>
 ```
 
-Pick the change outline the way a colleague would at a whiteboard:
+Stage 2's implementer picks the change outline the way a colleague would at a whiteboard and writes it to `<criteriaDir>/outline.md`:
 
 | Change | View |
 | --- | --- |

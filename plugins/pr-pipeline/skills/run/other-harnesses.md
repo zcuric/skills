@@ -30,6 +30,10 @@ One heading per stage attempt (`## 4 review (2)` for the second), with status, s
 | --- | --- |
 | `{ action: "start" }`, `stage`, `link`, `unlink`, `close` | Write the line to `run.md`. A `did`, `flag` or `note` list is one line per item. |
 | `{ action: "status" }`, with any `detail` | Read `run.md`. |
+| `{ action: "batch", calls: [...] }` | Do each call in order; stop at the first that fails. |
+| `criteria` and `links` lists on a stage call | One `criterion` or `link` line each in `run.md`. |
+| "the tool rewrites the status strip", `{ action: "strip" }` | Rewrite the line between the `pipeline-status` markers by hand at the end of stages 4, 6, 7, 8 and 9 and after a delta review: `gh pr view <n> --json body -q .body > body.md`, replace only the text between the markers with the slots from the run skill's table, `gh pr edit <n> --body-file body.md`. |
+| `{ action: "review-prepare" }`, `{ action: "review-post" }` | See "Review by hand" below. Claude Code does the same when a review runs standalone with no pipeline run for the branch. |
 | `{ action: "profile", detail: "guard" }` | Only the `changedGuarded` and `newGuarded` part of the row below. |
 | `{ action: "profile" }` | Read `.pr-pipeline.json`, else `.claude/pr-pipeline.json`; one the branch changes is read with `git show origin/<base>:<file>`, one it adds is ignored. `<base>` is the PR's `baseRefName` once there is a PR, else the default branch; run `git fetch origin <base>` first. `changedGuarded` is `git diff --name-only --no-renames $(git merge-base origin/<base> HEAD)` filtered to rule files, `REVIEW.md`, `CODEOWNERS`, `.claude/`, `.github/`, `.ai/rules/`, git hooks, the profile and secret-shaped files. Write the first list to `run.md` as `note: Guarded at start: <paths or none>`; `newGuarded` is every later entry that is not in that note. Without a profile file, discover: `gh repo view --json nameWithOwner,defaultBranchRef`, `gh label list`, the lint and test commands in the build files, the rule files that exist (`AGENTS.md`, `CLAUDE.md`, `.ai/rules/index.md`). Fill the rest from the defaults in the plugin's `profiles/pr-pipeline.schema.json`. `criteriaDir` defaults to `~/.claude/pipeline/{owner}-{repo}/{ticket}`; create it. Offer to save a discovered profile in the stage-1 question. |
 | `{ action: "settings" }` | There are no plugin settings. The reviewer is a fresh run of this harness (below) unless the person names another; tracker `auto`; merge method `squash`. Find other CLIs with `command -v`. |
@@ -60,13 +64,41 @@ gh api graphql -f query='mutation($t:ID!){resolveReviewThread(input:{threadId:$t
 
 ## Review
 
-The rule that matters most carries over unchanged: the session that wrote the code does not review it. The reviewer, the security lane and the verifier each run in a fresh process that sees only its prompt file.
+The rule that matters most carries over unchanged: the session that wrote the code does not review it. The reviewer, the rules lane, the security lane and the verifier each run in a fresh process that sees only its prompt file.
 
-- Default backend: this harness's own CLI, non-interactive and read-only where it can be, with `<criteriaDir>/review-prompt.md` as the whole prompt, the reviewer rules from `agents/reviewer.md` included as section 1 and the diff as section 7. For Codex and OpenCode the commands are the ones in the review skill's backend table.
-- The security lane runs the same way, with `<criteriaDir>/security-prompt.md` as the whole prompt: the body of `agents/security.md` as section 1, the diff last. It starts beside the reviewer when the harness can run a second process, otherwise right after it.
+- Default backend: this harness's own CLI, non-interactive and read-only where it can be, with `<criteriaDir>/review-prompt.md` as the whole prompt: the reviewer rules from `agents/reviewer.md`, then `review-context.md`, then the diff. For Codex and OpenCode the commands are the ones in the review skill's backend table. One process reviews, so it runs the whole pass alone.
+- The rules lane, the security lane and the verifier run the same way on `rules-prompt.md`, `security-prompt.md` and `verify-prompt.md`, each built as the review skill and its `rules.md` and `security.md` say for a CLI backend. They start beside the reviewer when the harness can run a second process, otherwise right after it; the verifier runs last.
 - A second harness installed (`claude`, `codex`, `opencode`): offer it in the stage-1 question. A reviewer from a different model family than the implementer catches more. `claude` here is `claude -p --model <model> --permission-mode plan < <criteriaDir>/review-prompt.md`.
 - Where the review skill says "fall back to claude", fall back to this harness's default backend, and flag it the same way.
 - A harness with no way to start a fresh process reviews in this session, reading only the prompt file and the code, and records `flag: "Review ran in the implementing session; get a second look"`.
+
+### Review by hand
+
+`review-prepare` becomes these steps; write the result to `<criteriaDir>/review-context.md` with shell redirection where you can, so the PR body and file list are not read into the session twice:
+
+```bash
+gh pr view <n> --json number,title,body,headRefName,baseRefName,url,files,reviews
+git fetch origin <baseRefName>
+BASE=$(git merge-base HEAD origin/<baseRefName>)   # delta mode: BASE=<sha>
+git diff --name-only $BASE...HEAD                  # delta mode: $BASE..HEAD
+git diff $BASE...HEAD | wc -c                      # diffBytes
+```
+
+- `round` is the count of reviews whose body starts `**AI review`, plus one.
+- Rule files: the profile's `rules` and `threatModel`, the files a rules index (`index.md`) maps the changed paths to, and `REVIEW.md` at the root and in every directory above a changed file. Copy each as it is at the base, `git show origin/<baseRefName>:<path> > <criteriaDir>/rules/<path>`; a file missing there is not a rule. Mark one the PR changes `· changed in this PR`.
+- Findings already posted, on a second or later review: one line each as `path:line · title · open|resolved`, from the AI review threads (the GraphQL query above).
+- The context file's sections, in order: Pull request (branch, base SHA, title, body), Acceptance criteria (from `<criteriaDir>/acceptance.md`), Changed files, Rule files, Findings already posted.
+
+`review-post` becomes:
+
+```bash
+gh api repos/{owner}/{repo}/pulls/<n>/reviews --input <criteriaDir>/review.json
+```
+
+- A 422 that names a line: drop the comments on lines outside the diff's hunks, post once more, and treat the dropped ones as `refused`.
+- The comment URLs exist only after posting, so link the findings table in a second step: read each comment's `html_url` with `gh api repos/{owner}/{repo}/pulls/<n>/reviews/<review_id>/comments`, match it to its row by `path` and `line` (two rows on one line take the comments in order), write `{ "body": "<linked body>" }` to `<criteriaDir>/review-body.json`, and `gh api -X PUT repos/{owner}/{repo}/pulls/<n>/reviews/<review_id> --input <criteriaDir>/review-body.json`. When the update fails, the unlinked table stays.
+- Swap the label from the profile map, a `null` key skipped: `gh pr edit <n> --remove-label "<labels.aiChangesRequested>" --add-label "<labels.aiLgtm>"`, or the reverse.
+- Record the review's `html_url` as a `link` on stage `review`.
 
 ## What does not carry over
 

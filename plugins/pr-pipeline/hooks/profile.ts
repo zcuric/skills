@@ -2,6 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { MergeMethod, PipelineRun, ProfileLabels, RepoProfile, Tracker } from '../types'
 import { gh, git, runCommand } from './github'
+import { runCheckout } from './runs'
 
 export const PROFILE_FILES = ['.pr-pipeline.json', '.claude/pr-pipeline.json'] as const
 const RULE_FILES = ['CLAUDE.md', 'AGENTS.md', '.ai/rules/index.md']
@@ -399,7 +400,7 @@ export type ProfileOutcome = { ok: true; result: ProfileResult } | { ok: false; 
 /** Resolves the repo profile of a run: a profile file, else discovery; defaults fill the rest; creates the criteria dir. */
 /** `prBase` is the base branch of the run's PR: a stacked PR is measured against its parent, not the default branch. */
 export async function resolveProfile($: EngineInterface, run: PipelineRun, options: { save?: boolean; prBase?: string } = {}): Promise<ProfileOutcome> {
-  const cwd = run.cwd ?? (await $.session.cwd())
+  const cwd = await runCheckout($, run)
   const root = await repoRoot($, cwd)
   const target: RepoTarget = { root, ...(run.repo !== undefined ? { slug: run.repo } : {}), ...(run.host !== undefined ? { host: run.host } : {}) }
   const repo = await discoverRepo($, target)
