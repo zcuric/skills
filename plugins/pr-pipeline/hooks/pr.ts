@@ -3,6 +3,8 @@ import type { EngineInterface, Timer } from 'claude-code'
 
 import type { MergeMethod, PipelineRun, PrRef, PrSnapshot, PrState, PrSummary, PrThread, ReplyBox, Runs } from '../types'
 import { fetchPr, mergePr, parsePrUrl, replyToThread, rerunFailed, resolveThread, toSummary } from './github'
+import { appendLedger } from './ledger'
+import { isAiFinding } from './review'
 import { changeRun, closeRun, concernsSession, isSessionKey, pickedKeyFor, pollStoreKey, pruneStore, sessionScope } from './runs'
 
 const runs = atom({ plugin: 'pr-pipeline', key: 'runs' } as const, {} as Runs)
@@ -12,6 +14,7 @@ const drafts = atom({ plugin: 'pr-pipeline', key: 'drafts' } as const, {} as Rec
 const prBusy = atom({ plugin: 'pr-pipeline', key: 'prBusy' } as const, null as string | null)
 
 const DEBOUNCE_MS = 15_000
+const LEDGER_THREAD_CAP = 300
 const STUCK_FETCH_MS = 45_000
 export const CLOSE_AFTER_MS = 5 * 60_000
 const OTHER_RUN_POLL_MS = 10 * 60_000
@@ -47,7 +50,7 @@ function transitionToasts($: EngineInterface, before: Seen | undefined, after: P
 export async function refreshPr(
   $: EngineInterface,
   key: string,
-  options: { fresh?: boolean; reason?: string } = {},
+  options: { fresh?: boolean; reason?: string; seedThreads?: boolean } = {},
 ): Promise<PrState | undefined> {
   const run = (await read($, runs))[key]
   const ref = prRefOf(run)
@@ -81,7 +84,38 @@ export async function refreshPr(
     }), { touch: false })
   }
   if (isNewlyMerged && isOurs) $.ui.toast(`PR #${snapshot.number} merged · run closes in 5 min`)
+  if (options.seedThreads === true) await seedLedgerThreads($, key, snapshot.threads)
+  else await ledgerOutsideFindings($, key, snapshot.threads)
   return next
+}
+
+const cappedThreads = (ids: readonly string[]): string[] => [...new Set(ids)].slice(-LEDGER_THREAD_CAP)
+
+/** Marks every thread on the PR as seen when an AI review is posted, so only threads opened after it count as outside findings. */
+export async function seedLedgerThreads($: EngineInterface, key: string, threads: readonly PrThread[]): Promise<void> {
+  const known = (await read($, runs))[key]?.ledgerThreads
+  const seeded = cappedThreads([...(known ?? []), ...threads.map(thread => thread.id)])
+  if (known !== undefined && seeded.length === known.length && seeded.every((id, at) => id === known[at])) return
+  await changeRun($, key, existing => ({ ...existing, ledgerThreads: seeded }), { touch: false })
+}
+
+/** Ledgers each review thread a person or another bot opened after the run's first AI review; the pipeline's own findings only join the seen list. */
+async function ledgerOutsideFindings($: EngineInterface, key: string, threads: readonly PrThread[]): Promise<void> {
+  const run = (await read($, runs))[key]
+  const known = run?.ledgerThreads
+  if (run === undefined || known === undefined) return
+  const fresh = threads.filter(thread => !known.includes(thread.id))
+  if (fresh.length === 0) return
+  const saved = await changeRun($, key, existing => ({ ...existing, ledgerThreads: cappedThreads([...(existing.ledgerThreads ?? []), ...fresh.map(thread => thread.id)]) }), { touch: false })
+  for (const thread of fresh.filter(candidate => !isAiFinding(candidate.comments[0]?.body ?? ''))) {
+    await appendLedger($, saved, {
+      event: 'outside-finding',
+      threadId: thread.id,
+      author: thread.comments[0]?.author ?? '',
+      ...(thread.path !== '' ? { path: thread.path } : {}),
+      ...(run.reviewRound !== undefined ? { afterReviewRound: run.reviewRound } : {}),
+    })
+  }
 }
 
 /** The run an open reply box holds back from refreshing, until ten minutes after the box opened. */

@@ -1,0 +1,157 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+
+import { summarizeLedger } from '../hooks/ledger'
+import { boot, fakeBash, ledgerOf, START, TOOL } from './kit'
+import type { Route } from './kit'
+
+const FORK = 'f'.repeat(40)
+const DIR = '/home/dev/.claude/pipeline/o-r/ABC-1'
+const REPO_VIEW = { nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' }, squashMergeAllowed: true }
+const ROUTES: Route[] = [
+  [['gh', 'pr', 'view', '--json', 'url,state,headRefName'], { exitCode: 1, stderr: 'no pull requests found' }],
+  [['gh', 'repo', 'view'], { stdout: JSON.stringify(REPO_VIEW) }],
+  [['git', 'fetch', '--quiet', 'origin', 'main'], {}],
+  [['git', 'rev-parse', '--verify', '--quiet', 'origin/main'], { stdout: 'b'.repeat(40) }],
+  [['git', 'merge-base', 'origin/main', 'HEAD'], { stdout: `${FORK}\n` }],
+  [['git', 'diff', '--name-only', '--no-renames', FORK], { stdout: 'app/a.ts\n' }],
+  [['git', 'ls-files', '--others', '--exclude-standard'], {}],
+  [['git', 'rev-parse', 'HEAD'], { stdout: `${'a'.repeat(40)}\n` }],
+]
+
+type Setup = { withDir?: boolean; denyLedger?: boolean; hooks?: () => void }
+
+/** A run on feature/current; `withDir` false leaves the profile uncalled, `denyLedger` fails every ledger write. */
+const setup = async ($: Engine, on: Parameters<typeof boot>[0], { withDir = true, denyLedger = false, hooks }: Setup = {}) => {
+  hooks?.()
+  const booted = boot(on, ROUTES)
+  mock.store(on)
+  const files: Record<string, string> = {}
+  on('fs.read', (_$, e) => (e.path in files ? { value: files[e.path] ?? '' } : { deny: `ENOENT: ${e.path}` }))
+  on('fs.exists', (_$, e) => ({ value: e.path in files }))
+  on('fs.write', (_$, e) => {
+    if (denyLedger && e.path.endsWith('/ledger.jsonl')) return { deny: 'EACCES' }
+    files[e.path] = e.text
+    return { value: undefined }
+  })
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', ticket: 'ABC-1' })
+  if (withDir) await $.tool.call({ tool: TOOL, action: 'profile' })
+  return { ...booted, files }
+}
+
+const line = (event: Record<string, unknown>): string => JSON.stringify({ t: '2026-12-01T10:00:00.000Z', run: 'o/r#b', ...event })
+
+test('summarizeLedger totals stages, agents, pushes and reviews, and counts bad lines as skipped', () => {
+  const text = [
+    line({ event: 'stage', stage: 'implement', status: 'done', attempt: 1, durationMs: 60_000 }),
+    line({ event: 'stage', stage: 'implement', status: 'running', attempt: 2 }),
+    line({ event: 'stage', stage: 'implement', status: 'done', attempt: 2, durationMs: 30_000 }),
+    line({ event: 'agent', agentId: 'a1', durationMs: 5_000, inputTokens: 100, outputTokens: 20, cacheReadTokens: 50, cacheCreationTokens: 5, estimatedCostUsd: 0.5 }),
+    line({ event: 'agent', agentId: 'a2', durationMs: 1_000, inputTokens: 10, outputTokens: 2 }),
+    line({ event: 'push', dir: '/repo', branch: 'b' }),
+    line({ event: 'ci-fix', check: 'lint', pushes: 1 }),
+    line({ event: 'outside-finding', threadId: 'T1', author: 'ana', afterReviewRound: 1 }),
+    line({ event: 'review', round: 1, verdict: 'lgtm', score: 4 }),
+    line({ event: 'outside-finding', threadId: 'T2', author: 'bob', afterReviewRound: 1 }),
+    line({ event: 'teleport' }),
+    '{not json',
+    JSON.stringify({ event: 'push' }),
+    '',
+  ].join('\n')
+  expect(summarizeLedger(text)).toEqual({
+    stages: { implement: { attempts: 2, durationMs: 90_000, status: 'done' } },
+    agents: { count: 2, turns: 2, durationMs: 6_000, inputTokens: 110, outputTokens: 22, cacheReadTokens: 50, cacheCreationTokens: 5, estimatedCostUsd: 0.5 },
+    pushes: 1,
+    ciFixPushes: 1,
+    reviews: [{ round: 1, verdict: 'lgtm', score: 4 }],
+    outsideFindings: { count: 2, afterLgtm: 1 },
+    events: 10,
+    skipped: 3,
+  })
+})
+
+test('summarizeLedger counts an agent once across its turns, and an outside finding once however often it is ledgered', () => {
+  const text = [
+    line({ event: 'agent', agentId: 'a1', durationMs: 1_000, inputTokens: 10 }),
+    line({ event: 'agent', agentId: 'a1', durationMs: 2_000, inputTokens: 20 }),
+    line({ event: 'agent', agentId: 'a2', durationMs: 3_000, inputTokens: 30 }),
+    line({ event: 'outside-finding', threadId: 'T1', author: 'ana', afterReviewRound: 1 }),
+    line({ event: 'outside-finding', threadId: 'T1', author: 'ana', afterReviewRound: 1 }),
+  ].join('\n')
+  const summary = summarizeLedger(text)
+  expect(summary.agents).toMatchObject({ count: 2, turns: 3, durationMs: 6_000, inputTokens: 60 })
+  expect(summary.outsideFindings).toEqual({ count: 1, afterLgtm: 0 })
+})
+
+test('a failed ledger write never fails the stage call', async ($, on) => {
+  const { files } = await setup($, on, { denyLedger: true })
+  const answer = await $.tool.call({ tool: TOOL, action: 'stage', stage: 'implement', status: 'running' })
+  expect(answer.deny).toBeUndefined()
+  expect(files[`${DIR}/ledger.jsonl`]).toBeUndefined()
+  expect(String(answer.result)).toContain('implement')
+})
+
+test('every stage status change is ledgered once with its attempt, model and duration, and the ledger action sums them', async ($, on) => {
+  const { clock, files } = await setup($, on)
+  await $.tool.call({ tool: TOOL, action: 'stage', stage: 'implement', status: 'running', model: 'opus', effort: 'high' })
+  await clock.advance(90_000)
+  await $.tool.call({ tool: TOOL, action: 'stage', stage: 'implement', status: 'done', summary: 'built' })
+  await $.tool.call({ tool: TOOL, action: 'stage', stage: 'implement', note: 'no status change' })
+  await $.tool.call({ tool: TOOL, action: 'stage', stage: 'implement', status: 'running' })
+  await $.tool.call({ tool: TOOL, action: 'batch', calls: [{ action: 'stage', stage: 'enhance', status: 'skipped' }] })
+
+  const stages = ledgerOf(files, DIR).filter(entry => entry.event === 'stage')
+  expect(stages.map(({ t: _t, ...entry }) => entry)).toEqual([
+    { run: 'o/r#feature/current', event: 'stage', stage: 'implement', status: 'running', attempt: 1, model: 'opus', effort: 'high' },
+    { run: 'o/r#feature/current', event: 'stage', stage: 'implement', status: 'done', attempt: 1, model: 'opus', effort: 'high', durationMs: 90_000 },
+    { run: 'o/r#feature/current', event: 'stage', stage: 'implement', status: 'running', attempt: 2, model: 'opus', effort: 'high' },
+    { run: 'o/r#feature/current', event: 'stage', stage: 'enhance', status: 'skipped', attempt: 1, durationMs: 0 },
+  ])
+
+  const summary = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'ledger' })).result))
+  expect(summary.stages.implement).toEqual({ attempts: 2, durationMs: 90_000, status: 'running' })
+  expect(summary.file).toBeUndefined()
+  const full = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'ledger', detail: 'full' })).result))
+  expect(full.file).toBe(`${DIR}/ledger.jsonl`)
+})
+
+test('a run with no criteria dir writes no ledger, and the ledger action says why', async ($, on) => {
+  const { files } = await setup($, on, { withDir: false })
+  await $.tool.call({ tool: TOOL, action: 'stage', stage: 'implement', status: 'running' })
+  expect(Object.keys(files).filter(path => path.endsWith('ledger.jsonl'))).toEqual([])
+  expect((await $.tool.call({ tool: TOOL, action: 'ledger' })).deny).toBe('pr-pipeline: the run has no criteriaDir: call profile first.')
+})
+
+test('a push is ledgered only when it ran to success on a branch with an unfinished run', async ($, on) => {
+  const outcome = { answer: { result: { stdout: '', stderr: '', interrupted: false } } as Record<string, unknown> }
+  const { files } = await setup($, on, { hooks: () => fakeBash(on, () => outcome.answer) })
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  outcome.answer = { result: { stdout: '', stderr: '', interrupted: true } }
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  outcome.answer = { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bg1' } }
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  outcome.answer = { isError: true, result: { stdout: '', stderr: 'rejected', interrupted: false }, text: 'rejected' }
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  outcome.answer = { deny: 'blocked' }
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  outcome.answer = { result: { stdout: '', stderr: '', interrupted: false } }
+  await $.tool.call({ tool: 'Bash', command: 'git status' })
+  expect(ledgerOf(files, DIR).filter(entry => entry.event === 'push').map(({ dir, branch }) => ({ dir, branch }))).toEqual([{ dir: '/repo', branch: 'feature/current' }])
+})
+
+test('a finished subagent of a session with an unfinished run is ledgered with its tokens', async ($, on) => {
+  const { files } = await setup($, on, {
+    hooks: () => {
+      on('agent.list', () => ({ value: [{ id: 'ag1', type: 'pr-pipeline:reviewer', description: 'Review PR', model: 'claude-opus', cost: { usd: 0.25 } }] as never }))
+      on('turn.complete', (_$, e) => ({ text: e.answer }))
+    },
+  })
+  const usage = { input_tokens: 1200, output_tokens: 300, cache_read_input_tokens: 800, cache_creation_input_tokens: 40, model: 'claude-opus-5' }
+  await $.turn.complete({ answer: 'done', durationMs: 4_000, isAborted: false, turnId: 't1', reason: 'answer', agentId: 'ag1', usage })
+  await $.turn.complete({ answer: 'main', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  expect(ledgerOf(files, DIR).filter(entry => entry.event === 'agent').map(({ t: _t, run: _run, ...entry }) => entry)).toEqual([{
+    event: 'agent', agentId: 'ag1', type: 'pr-pipeline:reviewer', description: 'Review PR', model: 'claude-opus-5', durationMs: 4_000,
+    inputTokens: 1200, outputTokens: 300, cacheReadTokens: 800, cacheCreationTokens: 40, estimatedCostUsd: 0.25,
+  }])
+})

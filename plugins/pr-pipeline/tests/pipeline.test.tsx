@@ -408,7 +408,7 @@ test('detail is refused outside the actions it belongs to', async ($, on) => {
   expect(await call('status', 'all')).toBe('pr-pipeline: "detail" must be one of summary, threads, full, guard.')
   expect(await call('status', 'threads')).toBe('pr-pipeline: "detail" threads is for pr only, not status.')
   expect(await call('pr', 'guard')).toBe('pr-pipeline: "detail" guard is for profile only, not pr.')
-  expect(await call('profile', 'full')).toBe('pr-pipeline: "detail" full is for status and pr only, not profile.')
+  expect(await call('profile', 'full')).toBe('pr-pipeline: "detail" full is for status, pr and ledger only, not profile.')
   expect(await call('stage', 'summary', { stage: 'implement' })).toBe('pr-pipeline: "detail" summary is for status and pr only, not stage.')
   expect(await call('profile', 'guard', { save: true })).toBe('pr-pipeline: "detail" guard cannot go with "save": true; save without it.')
 })

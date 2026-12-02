@@ -39,6 +39,13 @@ One heading per stage attempt (`## 4 review (2)` for the second), with status, s
 | `{ action: "settings" }` | There are no plugin settings. The reviewer is a fresh run of this harness (below) unless the person names another; tracker `auto`; merge method `squash`. Find other CLIs with `command -v`. |
 | `{ action: "pr" }` | `gh pr view <n> --json state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,headRefOid`. With `detail: "threads"`, or wherever a skill reads thread titles: the GraphQL query below. |
 | `pr-reply`, `pr-resolve` | The two GraphQL mutations below; `resolve: true` on a reply is both, the reply first. |
+| `pr-create` | `gh pr create --base <base> --head <branch> --title "<title>" --body-file <criteriaDir>/pr-body.md`, after the push, then `gh pr edit <n> --add-label "<typeBug or typeFeature>" --add-label "<stateReview>"` (a `null` label left out), and a `link` line on stage `pr`. |
+| `labels` | `gh pr edit <n> --remove-label "<each other state label on the PR>" --add-label "<the state's label>"`. `ready` only when the risk is low, every criterion `yes` (at least one recorded), the review `lgtm` and of the current PR head, and `verify` done or skipped. A `null` label is skipped. |
+| `comment` | `gh pr comment <n> --body-file <file>` (each `attach` as `--attach <path>`, run from the file's directory, image references in the file relative to it), or `gh issue comment <n> --body-file <file>`; then a `link` line. An attachment that could not go up gets `flag: Proof posted without screenshots: <paths>`. |
+| `sync` | `git fetch origin <base> && git merge --no-edit origin/<base>`, never a rebase; the conflicts are what `git diff --name-only --diff-filter=U` lists. |
+| `ci-fix` | A `note: CI fix <check> <n>/3` line before each fix push; no fourth push for one check. |
+| `guard-allow`, the push guard | Before every push, work out `newGuarded` as the `profile` row says. A path the spec asks for gets `flag: Guarded change allowed: <path> — <reason>`; any other comes out of the branch first. |
+| `ledger` | None; `run.md` is the record. |
 | "read `<file>.md` from this skill's directory" | The same files, read at the same moments. |
 | The definition gate's product exploration and design pass | A subagent as two rows down, or this session; the notes, the question and the flag are the same. |
 | ToolSearch, "the tool is deferred" | Nothing to load. |
@@ -66,15 +73,15 @@ gh api graphql -f query='mutation($t:ID!){resolveReviewThread(input:{threadId:$t
 
 The rule that matters most carries over unchanged: the session that wrote the code does not review it. The reviewer, the rules lane, the security lane and the verifier each run in a fresh process that sees only its prompt file.
 
-- Default backend: this harness's own CLI, non-interactive and read-only where it can be, with `<criteriaDir>/review-prompt.md` as the whole prompt: the reviewer rules from `agents/reviewer.md`, then `review-context.md`, then the diff. For Codex and OpenCode the commands are the ones in the review skill's backend table. One process reviews, so it runs the whole pass alone.
+- Default backend: this harness's own CLI, non-interactive and read-only where it can be, with `<criteriaDir>/review-prompt.md` as the whole prompt: the reviewer rules from `agents/reviewer.md`, then `review-context.md`, then the diff. For Codex and OpenCode the commands are the ones in the review skill's backend table. 
 - The rules lane, the security lane and the verifier run the same way on `rules-prompt.md`, `security-prompt.md` and `verify-prompt.md`, each built as the review skill and its `rules.md` and `security.md` say for a CLI backend. They start beside the reviewer when the harness can run a second process, otherwise right after it; the verifier runs last.
-- A second harness installed (`claude`, `codex`, `opencode`): offer it in the stage-1 question. A reviewer from a different model family than the implementer catches more. `claude` here is `claude -p --model <model> --permission-mode plan < <criteriaDir>/review-prompt.md`.
+- A second harness installed (`claude`, `codex`, `opencode`): offer it in the stage-1 question. `claude` here is `claude -p --model <model> --permission-mode plan < <criteriaDir>/review-prompt.md`.
 - Where the review skill says "fall back to claude", fall back to this harness's default backend, and flag it the same way.
 - A harness with no way to start a fresh process reviews in this session, reading only the prompt file and the code, and records `flag: "Review ran in the implementing session; get a second look"`.
 
 ### Review by hand
 
-`review-prepare` becomes these steps; write the result to `<criteriaDir>/review-context.md` with shell redirection where you can, so the PR body and file list are not read into the session twice:
+`review-prepare` becomes these steps; write the result to `<criteriaDir>/review-context.md` with shell redirection where you can:
 
 ```bash
 gh pr view <n> --json number,title,body,headRefName,baseRefName,url,files,reviews
@@ -98,7 +105,7 @@ gh api repos/{owner}/{repo}/pulls/<n>/reviews --input <criteriaDir>/review.json
 - A 422 that names a line: drop the comments on lines outside the diff's hunks, post once more, and treat the dropped ones as `refused`.
 - The comment URLs exist only after posting, so link the findings table in a second step: read each comment's `html_url` with `gh api repos/{owner}/{repo}/pulls/<n>/reviews/<review_id>/comments`, match it to its row by `path` and `line` (two rows on one line take the comments in order), write `{ "body": "<linked body>" }` to `<criteriaDir>/review-body.json`, and `gh api -X PUT repos/{owner}/{repo}/pulls/<n>/reviews/<review_id> --input <criteriaDir>/review-body.json`. When the update fails, the unlinked table stays.
 - Swap the label from the profile map, a `null` key skipped: `gh pr edit <n> --remove-label "<labels.aiChangesRequested>" --add-label "<labels.aiLgtm>"`, or the reverse.
-- Record the review's `html_url` as a `link` on stage `review`.
+- Record the review's `html_url` as a `link` and close stage `review` `done` with `lgtm · <score>/5` or `changes requested · <score>/5`, plus ` · <n> held` when findings were held. With `round` over 3, post nothing unless the person asked for this review.
 
 ## What does not carry over
 

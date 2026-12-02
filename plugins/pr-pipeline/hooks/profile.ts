@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { MergeMethod, PipelineRun, ProfileLabels, RepoProfile, Tracker } from '../types'
+import { joinPath } from './checks'
 import { gh, git, runCommand } from './github'
 import { runCheckout } from './runs'
 
@@ -51,8 +52,14 @@ export type ProfileResult = {
   path?: string
   /** The profile file is tracked and the PR changes it, so its text came from `baseRef`. */
   fromBase?: boolean
-  /** `origin/<base>`, when the base branch is known and fetched. */
+  /** `origin/<base>` when fetched, else the local `<base>` with `baseStale`; absent when the guard is unknown. */
   baseRef?: string
+  /** Whether `changedGuarded` could be read; unknown means nothing about the guarded files is known, never that none changed. */
+  guard: 'known' | 'unknown'
+  /** Why the guard is unknown. */
+  guardReason?: string
+  /** `origin/<base>` could not be fetched or verified, so `baseRef` is the local branch. */
+  baseStale?: true
   /** Guarded files the branch changes against its merge base with `baseRef`; present whenever `baseRef` is. */
   changedGuarded?: string[]
   /** The `changedGuarded` entries that were not there at the run's first profile call: the run's own, not a person's. */
@@ -333,24 +340,36 @@ async function repoRoot($: EngineInterface, cwd: string): Promise<string> {
   return root === '' ? cwd : root
 }
 
-type Baseline = { baseRef: string; changed: string[] }
+type Baseline = { baseRef: string; changed: string[]; isStale: boolean }
+
+const lines = (text: string): string[] => text.split('\n').map(line => line.trim()).filter(line => line !== '')
+
+/** `origin/<base>` freshly fetched; else the existing `origin/<base>`, then the local `<base>`, both stale; null when none resolves. */
+async function baseRefOf($: EngineInterface, root: string, base: string): Promise<{ baseRef: string; isStale: boolean } | null> {
+  const remote = `origin/${base}`
+  const fetched = await git($, ['fetch', '--quiet', 'origin', base], root)
+  if ((await git($, ['rev-parse', '--verify', '--quiet', remote], root)).ok) return { baseRef: remote, isStale: !fetched.ok }
+  if ((await git($, ['rev-parse', '--verify', '--quiet', `refs/heads/${base}`], root)).ok) return { baseRef: base, isStale: true }
+  return null
+}
 
 /**
- * `origin/<base>`, fetched first so a stale ref never passes the base's own commits off as the branch's, and the files the
- * checkout changes against its merge base with it (tracked files, committed or not); null when either is unknown.
+ * The base ref, fetched first so a stale ref never passes the base's own commits off as the branch's, and the files the
+ * checkout changes against its merge base with it (tracked files, committed or not, and untracked ones); a reason when unknown.
  */
-async function readBaseline($: EngineInterface, root: string, base: string | undefined): Promise<Baseline | null> {
-  if (base === undefined) return null
-  const baseRef = `origin/${base}`
-  await git($, ['fetch', '--quiet', 'origin', base], root)
-  const verified = await git($, ['rev-parse', '--verify', '--quiet', baseRef], root)
-  if (!verified.ok) return null
-  const mergeBase = await git($, ['merge-base', baseRef, 'HEAD'], root)
+async function readBaseline($: EngineInterface, root: string, base: string | undefined): Promise<Baseline | { reason: string }> {
+  if (base === undefined) return { reason: 'the base branch is unknown' }
+  const ref = await baseRefOf($, root, base)
+  if (ref === null) return { reason: `neither origin/${base} nor ${base} resolves` }
+  const mergeBase = await git($, ['merge-base', ref.baseRef, 'HEAD'], root)
   const forkPoint = mergeBase.ok ? mergeBase.stdout.trim() : ''
-  if (forkPoint === '') return null
+  if (forkPoint === '') return { reason: `no merge base with ${ref.baseRef}` }
   const diff = await git($, ['diff', '--name-only', '--no-renames', forkPoint], root)
-  if (!diff.ok) return null
-  return { baseRef, changed: diff.stdout.split('\n').map(line => line.trim()).filter(line => line !== '') }
+  if (!diff.ok) return { reason: `the diff against ${ref.baseRef} failed: ${diff.error}` }
+  const untracked = await git($, ['ls-files', '--others', '--exclude-standard'], root)
+  if (!untracked.ok) return { reason: `the untracked files could not be listed: ${untracked.error}` }
+  const changed = [...new Set([...lines(diff.stdout), ...lines(untracked.stdout)])]
+  return { ...ref, changed }
 }
 
 /** The profile file's text: from `baseRef` when the branch changes a tracked one (null when the branch added it), else the working tree's. */
@@ -395,6 +414,14 @@ async function fillFromRepo($: EngineInterface, given: Found, target: RepoTarget
   }
 }
 
+/** Why a criteria dir is refused: `/`, home, or a parent of home; null when it is narrower. */
+const broadDirRefusal = (criteriaDir: string, home: string | undefined): string | null => {
+  const dir = joinPath('/', criteriaDir)
+  const homeDir = home === undefined || home === '' ? null : joinPath('/', home)
+  const isBroad = dir === '/' || (homeDir !== null && (homeDir === dir || homeDir.startsWith(`${dir}/`)))
+  return isBroad ? `criteriaDir ${dir} is / or home or above it; the run writes and reads files there, so name a narrower dir.` : null
+}
+
 export type ProfileOutcome = { ok: true; result: ProfileResult } | { ok: false; error: string }
 
 /** Resolves the repo profile of a run: a profile file, else discovery; defaults fill the rest; creates the criteria dir. */
@@ -405,17 +432,21 @@ export async function resolveProfile($: EngineInterface, run: PipelineRun, optio
   const target: RepoTarget = { root, ...(run.repo !== undefined ? { slug: run.repo } : {}), ...(run.host !== undefined ? { host: run.host } : {}) }
   const repo = await discoverRepo($, target)
   const base = options.prBase ?? repo.base
-  const baseline = await readBaseline($, root, base)
+  const baselineRead = await readBaseline($, root, base)
+  const baseline = 'reason' in baselineRead ? null : baselineRead
   const file = await readProfileFile($, root, baseline)
   if (file !== null && 'error' in file) return { ok: false, error: `${file.path}: ${file.error}` }
   if (file !== null && options.save === true) return { ok: false, error: `${file.path} already exists; save is refused.` }
 
   const discovery = file === null ? await discover($, target, repo) : null
   const given = file !== null ? await fillFromRepo($, file.given, target, repo) : discovery?.found ?? {}
-  const profile = withDefaults(given, { ...(run.tracker !== undefined && run.tracker !== 'pr' ? { tracker: run.tracker } : {}) })
+  const defaulted = withDefaults(given, { ...(run.tracker !== undefined && run.tracker !== 'pr' ? { tracker: run.tracker } : {}) })
+  const profile = baseline === null ? { ...defaulted, criteriaDir: DEFAULT_CRITERIA_DIR } : defaulted
   const ruleFiles = [...profile.rules, ...(profile.threatModel !== null ? [profile.threatModel] : [])]
   const home = await $.env.get('HOME').catch(() => undefined)
   const criteriaDir = expandCriteriaDir(profile.criteriaDir, { home, root, slug: run.repo, ticket: run.ticket ?? run.branch })
+  const broad = broadDirRefusal(criteriaDir, home)
+  if (broad !== null) return { ok: false, error: broad }
   await runCommand($, ['mkdir', '-p', criteriaDir], {})
 
   let saved: string | undefined
@@ -430,7 +461,10 @@ export async function resolveProfile($: EngineInterface, run: PipelineRun, optio
       source: file !== null ? 'file' : 'discovered',
       ...(file !== null ? { path: file.path } : {}),
       ...(file !== null && file.fromBase ? { fromBase: true } : {}),
-      ...(baseline !== null ? { baseRef: baseline.baseRef, changedGuarded: baseline.changed.filter(path => isGuardedPath(path, ruleFiles)) } : {}),
+      ...(baseline === null
+        ? { guard: 'unknown' as const, ...('reason' in baselineRead ? { guardReason: baselineRead.reason } : {}) }
+        : { guard: 'known' as const, baseRef: baseline.baseRef, changedGuarded: baseline.changed.filter(path => isGuardedPath(path, ruleFiles)) }),
+      ...(baseline?.isStale === true ? { baseStale: true as const } : {}),
       ...(discovery !== null ? { discovered: discovery.summary } : {}),
       ...(base !== undefined ? { base } : {}),
       ...(saved !== undefined ? { saved } : {}),

@@ -1,10 +1,12 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface } from 'claude-code'
+import type { EngineInterface, TurnUsage } from 'claude-code'
 
 import type {
   Criterion,
   CriterionInput,
   Detail,
+  FindingCounts,
+  LabelState,
   Met,
   PipelineAction,
   PipelineOptions,
@@ -14,6 +16,7 @@ import type {
   PrSnapshot,
   PrState,
   PrThread,
+  ProfileLabels,
   ReviewVerdict,
   Risk,
   Runs,
@@ -24,17 +27,21 @@ import type {
   StageStatus,
   Tier,
 } from '../types'
-import { currentBranch, git, parsePrUrl, prHeadRef, prHeadSha, prPageUrl, replyToThread, resolveThread } from './github'
-import { failedChecks, prRefOf, refreshPr, schedulePrRefresh } from './pr'
+import { insideCriteriaDir, mentionRefusal } from './checks'
+import { currentBranch, gh, git, parsePrUrl, prHeadRef, prHeadSha, prPageUrl, replyToThread, resolveThread } from './github'
+import { appendLedger, ledgerPath, summarizeLedger } from './ledger'
+import { pushDirs } from './push'
+import { failedChecks, prRefOf, refreshPr, schedulePrRefresh, seedLedgerThreads, staleVerdictText } from './pr'
 import { resolveProfile } from './profile'
 import type { ProfileOutcome, ProfileResult } from './profile'
-import { eventConflict, parseReviewFile, postReview, prepareReview, swapLabels } from './review'
+import { aiReviewCount, eventConflict, isAiReviewBody, labelsOnPr, listReviews, parseReviewFile, postedForHead, postReview, prepareReview, swapLabels } from './review'
+import type { ListedReview, Posted } from './review'
 import { STRIP_STAGES, writeStrip } from './strip'
 import type { StripOutcome } from './strip'
 import {
-  BACKENDS, CLAUDE_MODELS, EFFORTS, STAGES, TRACKERS, addSessionKey, branchOfKey, changeRun, closeRun, ensureHarnesses, followStoreOnce,
-  freshRun, isOpenRun, isStageId, isTrunk, openPane, pipelineOptions, rekeyRun, repoFor, resolveRun, runCheckout, runKey, runKeyOf,
-  shortModel, stageLabel, watchPr, worktreeOf, writeConfig,
+  BACKENDS, CLAUDE_MODELS, EFFORTS, STAGES, TRACKERS, addSessionKey, branchOfKey, changeRun, closeRun, currentStageId, ensureHarnesses, followStoreOnce,
+  freshRun, isOpenRun, isSessionKey, isStageId, isTrunk, openPane, pipelineOptions, rekeyRun, repoFor, resolveRun, runCheckout, runKey, runKeyOf,
+  sessionScope, shortModel, stageLabel, watchPr, worktreeOf, writeConfig,
 } from './runs'
 import type { ResolvedRun } from './runs'
 
@@ -42,13 +49,16 @@ const runs = atom({ plugin: 'pr-pipeline', key: 'runs' } as const, {} as Runs)
 const selectedKey = atom({ plugin: 'pr-pipeline', key: 'selectedKey' } as const, null as string | null)
 const openStage = atom({ plugin: 'pr-pipeline', key: 'openStage' } as const, null as StageId | null)
 const prStates = atom({ plugin: 'pr-pipeline', key: 'pr' } as const, {} as Record<string, PrState>)
+const ghAttach = atom({ plugin: 'pr-pipeline', key: 'ghAttach' } as const, null as boolean | null)
 
 const ACTIONS: readonly PipelineAction[] = [
   'start', 'stage', 'link', 'unlink', 'status', 'pr', 'pr-reply', 'pr-resolve', 'settings', 'profile', 'close',
-  'batch', 'strip', 'review-prepare', 'review-post',
+  'batch', 'strip', 'review-prepare', 'review-post', 'guard-allow', 'ci-fix', 'pr-create', 'labels', 'comment', 'sync', 'ledger',
 ]
-const READ_ONLY: readonly PipelineAction[] = ['status', 'pr', 'settings', 'profile']
-const RUN_ONLY: readonly PipelineAction[] = ['stage', 'link', 'unlink', 'strip', 'review-prepare', 'review-post']
+const READ_ONLY: readonly PipelineAction[] = ['status', 'pr', 'settings', 'profile', 'ledger']
+const RUN_ONLY: readonly PipelineAction[] = [
+  'stage', 'link', 'unlink', 'strip', 'review-prepare', 'review-post', 'guard-allow', 'ci-fix', 'pr-create', 'labels', 'comment', 'sync', 'ledger',
+]
 const VERDICTS: readonly ReviewVerdict[] = ['lgtm', 'changes_requested']
 const STATUSES: readonly StageStatus[] = ['pending', 'running', 'done', 'failed', 'skipped']
 const ENDINGS: readonly StageStatus[] = ['done', 'failed', 'skipped']
@@ -56,15 +66,26 @@ const TIERS: readonly Tier[] = ['S', 'M', 'L']
 const RISKS: readonly Risk[] = ['low', 'medium', 'high']
 const METS: readonly Met[] = ['yes', 'partial', 'no']
 const DETAILS: readonly Detail[] = ['summary', 'threads', 'full', 'guard']
-const DETAIL_ACTIONS: Record<Detail, readonly PipelineAction[]> = { summary: ['status', 'pr'], full: ['status', 'pr'], threads: ['pr'], guard: ['profile'] }
+const DETAIL_ACTIONS: Record<Detail, readonly PipelineAction[]> = { summary: ['status', 'pr'], full: ['status', 'pr', 'ledger'], threads: ['pr'], guard: ['profile'] }
 const TITLE_LENGTH = 120
 const PR_PAGE = /\/pull\/\d+\/?$/
 const BRANCH_MOVE = /\bgit\s+(checkout\s+-b|switch\s+(?:-c|--create)|branch\s+(?:-m|-M|--move)|worktree\s+add\b[^;&|\n]*?\s-[bB])\s+([^;&|\n]+)/
 const REFRESH_STAGES: readonly StageId[] = ['pr', 'review', 'address', 'proof']
 const VERDICT_STAGES: readonly StageId[] = ['review', 'acceptance', 'proof']
 const SHA = /^[0-9a-f]{7,40}$/i
+const CI_FIX_CAP = 3
+const ROUND_CAP = 3
+const FINDING_LEVELS: ReadonlyArray<keyof FindingCounts> = ['high', 'medium', 'low']
+const BASE_STALE_FLAG = 'Base not fetched; rule files read from the branch'
+const GUARD_UNCHECKED = 'Guarded paths not checked: '
 // Host-agnostic so GitHub Enterprise PR urls are captured too.
 const PR_URL = /https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/\d+/
+const ISSUE_URL = /^https?:\/\/[^/\s]+\/([^/\s]+\/[^/\s]+)\/issues\/(\d+)/
+const ISSUE_TICKET = /^(?:([\w.-]+\/[\w.-]+))?#?(\d+)$/
+const ANY_URL = /https?:\/\/\S+/
+const PR_TYPES = ['bug', 'feature'] as const
+const COMMENT_TARGETS = ['pr', 'issue'] as const
+const STATE_LABELS: Record<LabelState, keyof ProfileLabels> = { review: 'stateReview', verified: 'aiVerified', ready: 'readyToMerge', needsWork: 'needsWork' }
 
 export type ToolAnswer = { result: string } | { deny: string }
 
@@ -79,6 +100,12 @@ const withStage = (run: PipelineRun, id: StageId, fn: (stage: Stage) => Stage): 
   ...run,
   stages: run.stages.map(stage => (stage.id === id ? fn(stage) : stage)),
 })
+
+/** The run with `flag` on its current stage (proof once every stage is closed), unless a stage already carries it. */
+const withFlagOnce = (run: PipelineRun, flag: string): PipelineRun =>
+  run.stages.some(stage => stage.flags.includes(flag))
+    ? run
+    : withStage(run, currentStageId(run) ?? 'proof', stage => ({ ...stage, flags: [...stage.flags, flag] }))
 
 const withLink = (stage: Stage, link: StageLink): Stage =>
   stage.links.some(known => known.href === link.href)
@@ -238,6 +265,9 @@ const prAnswer = (snapshot: PrSnapshot, detail: Detail | undefined): Record<stri
 }
 
 const guardAnswer = (result: ProfileResult & { newGuarded?: string[] }): Record<string, unknown> => ({
+  guard: result.guard,
+  ...(result.guardReason !== undefined ? { guardReason: result.guardReason } : {}),
+  ...(result.baseStale === true ? { baseStale: true } : {}),
   ...(result.base !== undefined ? { base: result.base } : {}),
   ...(result.baseRef !== undefined ? { baseRef: result.baseRef } : {}),
   ...(result.changedGuarded !== undefined ? { changedGuarded: result.changedGuarded } : {}),
@@ -248,10 +278,16 @@ const detailRefusal = (input: PipelineToolInput): string | null => {
   if (input.detail === undefined) return null
   if (!DETAILS.includes(input.detail)) return `"detail" must be one of ${DETAILS.join(', ')}.`
   const actions = DETAIL_ACTIONS[input.detail]
-  if (!actions.includes(input.action)) return `"detail" ${input.detail} is for ${actions.join(' and ')} only, not ${input.action}.`
+  const named = actions.length > 1 ? `${actions.slice(0, -1).join(', ')} and ${actions[actions.length - 1]}` : actions.join('')
+  if (!actions.includes(input.action)) return `"detail" ${input.detail} is for ${named} only, not ${input.action}.`
   if (input.detail === 'guard' && input.save === true) return '"detail" guard cannot go with "save": true; save without it.'
   return null
 }
+
+/** The snapshot of a refresh that succeeded; a failed fetch keeps the old one beside its error, which is no snapshot. */
+const freshSnapshot = (state: PrState | undefined): PrSnapshot | undefined => (state?.error === undefined ? state?.snapshot : undefined)
+
+const fetchError = (state: PrState | undefined): string => state?.error ?? 'PR not fetched'
 
 const noRunText = (key: string, all: Runs): string => {
   const open = Object.values(all).filter(run => isOpenRun(run) && !run.prOnly).map(run => run.key)
@@ -312,26 +348,47 @@ async function verdictSha($: EngineInterface, input: PipelineToolInput, run: Pip
   return SHA.test(sha) ? sha : null
 }
 
-/** Resolves the run's profile against its PR base and keeps the criteria dir, merge method, labels and first guarded set on the run. */
-async function applyProfile($: EngineInterface, key: string, run: PipelineRun, save: boolean): Promise<ProfileOutcome> {
+/** The run with `Guarded paths not checked: <reason>` on its current stage, unless it already carries one. */
+const withUncheckedGuardFlag = (run: PipelineRun, reason: string): PipelineRun =>
+  run.stages.some(stage => stage.flags.some(flag => flag.startsWith(GUARD_UNCHECKED)))
+    ? run
+    : withFlagOnce(run, `${GUARD_UNCHECKED}${reason}`)
+
+/** Whether a profile call may still take the run's first guarded set: implement not started and the guard read. */
+const takesGuardedAtStart = (run: PipelineRun, isProfileCall: boolean, result: ProfileResult): boolean =>
+  isProfileCall && run.guardedAtStart === undefined && result.guard === 'known' &&
+  run.stages.find(stage => stage.id === 'implement')?.status === 'pending'
+
+/**
+ * Resolves the run's profile against its PR base and keeps the criteria dir, merge method and labels on the run; only a profile
+ * call before implement starts keeps the first guarded set, and a profile call flags a guard it could not read.
+ */
+async function applyProfile(
+  $: EngineInterface, key: string, run: PipelineRun, options: { save?: boolean; isProfileCall?: boolean } = {},
+): Promise<ProfileOutcome> {
+  const isProfileCall = options.isProfileCall === true
   const prBase = prRefOf(run) === null ? '' : (await refreshPr($, key))?.snapshot?.baseRefName ?? ''
-  const resolved = await resolveProfile($, run, { save, ...(prBase !== '' ? { prBase } : {}) })
+  const resolved = await resolveProfile($, run, { save: options.save === true, ...(prBase !== '' ? { prBase } : {}) })
   if (!resolved.ok) return resolved
   const { criteriaDir, profile, changedGuarded } = resolved.result
-  const guardedAtStart = run.guardedAtStart ?? changedGuarded
-  await changeRun($, key, existing => ({
-    ...existing,
-    criteriaDir,
-    mergeMethod: profile.mergeMethod,
-    labels: profile.labels,
-    ...(guardedAtStart !== undefined ? { guardedAtStart: existing.guardedAtStart ?? guardedAtStart } : {}),
-  }))
-  const newGuarded = changedGuarded !== undefined && guardedAtStart !== undefined ? changedGuarded.filter(path => !guardedAtStart.includes(path)) : undefined
+  const saved = await changeRun($, key, existing => {
+    const profiled = {
+      ...existing,
+      criteriaDir,
+      mergeMethod: profile.mergeMethod,
+      labels: profile.labels,
+      ...(takesGuardedAtStart(existing, isProfileCall, resolved.result) ? { guardedAtStart: changedGuarded ?? [] } : {}),
+    }
+    const stale = resolved.result.baseStale === true ? withFlagOnce(profiled, BASE_STALE_FLAG) : profiled
+    return isProfileCall && resolved.result.guard === 'unknown' ? withUncheckedGuardFlag(stale, resolved.result.guardReason ?? 'unknown') : stale
+  })
+  const atStart = saved.guardedAtStart ?? []
+  const newGuarded = changedGuarded?.filter(path => !atStart.includes(path))
   return { ok: true, result: { ...resolved.result, ...(newGuarded !== undefined ? { newGuarded } : {}) } }
 }
 
 async function profileAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
-  const resolved = await applyProfile($, key, run, input.save === true)
+  const resolved = await applyProfile($, key, run, { save: input.save === true, isProfileCall: true })
   if (!resolved.ok) return deny(resolved.error)
   return { result: JSON.stringify(input.detail === 'guard' ? guardAnswer(resolved.result) : resolved.result) }
 }
@@ -349,9 +406,20 @@ async function reviewPrepareAnswer($: EngineInterface, input: PipelineToolInput,
   if (ref === null) return deny('this run has no PR.')
   if (input.since !== undefined && !SHA.test(input.since)) return deny('"since" must be a commit sha (7 to 40 hex characters).')
   const state = await refreshPr($, key, { fresh: true, reason: 'tool' })
-  const resolved = await applyProfile($, key, run, false)
-  if (!resolved.ok) return deny(resolved.error)
+  const snapshot = freshSnapshot(state)
   const cwd = await runCheckout($, run)
+  if ((await currentBranch($, cwd)) !== run.branch) return deny(`no checkout holds branch ${run.branch}`)
+  const prHead = snapshot?.headSha
+  if (prHead !== undefined) {
+    const head = await git($, ['rev-parse', 'HEAD'], cwd)
+    const checkoutHead = head.ok ? head.stdout.trim() : ''
+    if (checkoutHead !== prHead) {
+      return deny(`checkout HEAD ${checkoutHead === '' ? 'unknown' : checkoutHead.slice(0, 7)} is not the PR head ${prHead.slice(0, 7)}: ` +
+        'push the branch or check out the PR head, then call review-prepare again.')
+    }
+  }
+  const resolved = await applyProfile($, key, run)
+  if (!resolved.ok) return deny(resolved.error)
   const top = await git($, ['rev-parse', '--show-toplevel'], cwd)
   const root = top.ok && top.stdout.trim() !== '' ? top.stdout.trim() : cwd
   const prepared = await prepareReview($, {
@@ -363,32 +431,357 @@ async function reviewPrepareAnswer($: EngineInterface, input: PipelineToolInput,
     since: input.since,
     ref,
     cwd,
-    threads: state?.snapshot?.threads ?? [],
+    threads: snapshot?.threads ?? [],
   })
-  const missing = [...prepared.missing, ...(state?.snapshot === undefined ? [`review threads: ${state?.error ?? 'PR not fetched'}`] : [])]
+  const missing = [
+    ...prepared.missing,
+    ...(snapshot === undefined ? [`review threads: ${state?.error ?? 'PR not fetched'}`] : []),
+    ...(prHead === undefined ? [`PR head: ${state?.error ?? 'not returned'}, so the checkout was not compared with it`] : []),
+  ]
   return { result: JSON.stringify({ ...prepared, missing }) }
+}
+
+const isCount = (value: unknown): boolean => typeof value === 'number' && Number.isInteger(value) && value >= 0
+
+const isFindingCounts = (value: unknown): boolean =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) &&
+  Object.entries(value).every(([level, count]) => FINDING_LEVELS.includes(level as keyof FindingCounts) && isCount(count))
+
+const reviewPostRefusal = (input: PipelineToolInput): string | null => {
+  const verdict = input.verdict
+  if (verdict === undefined || !VERDICTS.includes(verdict)) return `"verdict" must be one of ${VERDICTS.join(', ')}.`
+  if (typeof input.score !== 'number' || !Number.isInteger(input.score) || input.score < 1 || input.score > 5) return '"score" must be a whole number from 1 to 5.'
+  if (input.confidence === undefined) return '"confidence" is required: a percentage from 0 to 100.'
+  if (input.held !== undefined && !isCount(input.held)) return '"held" must be a count.'
+  if (input.findings !== undefined && !isFindingCounts(input.findings)) return '"findings" must be { high?, medium?, low? } counts.'
+  return null
+}
+
+const stripState = (outcome: StripOutcome): string => (outcome.status === 'failed' ? `failed: ${outcome.error}` : outcome.status)
+
+/** `lgtm · 4/5` or `changes requested · 3/5`, with ` · 2 held` when findings were held back. */
+const reviewSummary = (verdict: ReviewVerdict, score: number, held: number): string =>
+  [verdict === 'lgtm' ? 'lgtm' : 'changes requested', `${score}/5`, ...(held > 0 ? [`${held} held`] : [])].join(' · ')
+
+type RoundOutcome = { round: number } | { refusal: string }
+
+/** The round of this review: a reused AI review keeps its own; refused past the cap, or when the reviews cannot be listed, unless overridden. */
+const roundOf = (reviews: readonly ListedReview[] | null, reused: ListedReview | null, run: PipelineRun, override: boolean): RoundOutcome => {
+  if (reviews === null) {
+    return override
+      ? { round: (run.reviewRound ?? 0) + 1 }
+      : { refusal: 'the AI reviews on this PR could not be listed, so the round cap cannot be checked: retry, or pass override.' }
+  }
+  const count = aiReviewCount(reviews)
+  if (reused !== null) return { round: isAiReviewBody(reused.body) ? count : count + 1 }
+  if (count + 1 > ROUND_CAP && !override) return { refusal: 'round cap reached: three AI reviews are already on this PR.' }
+  return { round: count + 1 }
 }
 
 async function reviewPostAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
   const ref = prRefOf(run)
   if (ref === null) return deny('this run has no PR.')
-  const verdict = input.verdict
-  if (verdict === undefined || !VERDICTS.includes(verdict)) return deny(`"verdict" must be one of ${VERDICTS.join(', ')}.`)
+  const refusal = reviewPostRefusal(input)
+  if (refusal !== null) return deny(refusal)
+  const verdict = input.verdict as ReviewVerdict
   if (run.criteriaDir === undefined) return deny('the run has no criteriaDir: call profile or review-prepare first.')
   const review = parseReviewFile(await $.fs.read(`${run.criteriaDir}/review.json`).catch(() => null))
   if (typeof review === 'string') return deny(review)
   const conflict = eventConflict(review.event, verdict)
   if (conflict !== null) return deny(conflict)
-  const posted = await postReview($, ref, run.cwd, review, run.pr?.headSha)
+  const mention = mentionRefusal([['review.json "body"', review.body], ...review.comments.map((comment, at) => [`review.json comments[${at}]`, comment.body] as const)])
+  if (mention !== null) return deny(mention)
+  const reviews = await listReviews($, ref, run.cwd)
+  const head = (await prHeadSha($, ref, run.cwd)) ?? undefined
+  const reused = reviews === null ? null : postedForHead(reviews, review.body, head)
+  const round = roundOf(reviews, reused, run, input.override === true)
+  if ('refusal' in round) return deny(round.refusal)
+  const posted: Posted | { error: string } = reused !== null
+    ? { url: reused.url, event: review.event, comments: review.comments.length, linked: false, refused: [], reused: true }
+    : await postReview($, ref, run.cwd, review, head ?? run.pr?.headSha)
   if ('error' in posted) return deny(`review not posted: ${posted.error}`)
-  const labels = run.labels ?? (await applyProfile($, key, run, false).then(resolved => (resolved.ok ? resolved.result.profile.labels : undefined)))
-  const onPr = labels === undefined ? null : (await refreshPr($, key, { fresh: true, reason: 'tool' }))?.snapshot?.labels ?? null
-  const swapped = labels === undefined ? { error: 'no profile labels' } : await swapLabels($, ref, run.cwd, labels, verdict, onPr)
-  if (posted.url !== '') {
-    await changeRun($, key, existing => linkedRun(existing, 'review', { label: 'AI review', href: posted.url }))
+  const snapshot = freshSnapshot(await refreshPr($, key, { fresh: true, reason: 'tool', seedThreads: true }))
+  if (snapshot === undefined) await seedLedgerThreads($, key, [])
+  const labels = run.labels ?? (await applyProfile($, key, run).then(resolved => (resolved.ok ? resolved.result.profile.labels : undefined)))
+  const swapped = labels === undefined ? { error: 'no profile labels' } : await swapLabels($, ref, run.cwd, labels, verdict, snapshot?.labels ?? null)
+  const headSha = head ?? snapshot?.headSha ?? null
+  const now = await $.clock.now()
+  const closed = await changeRun($, key, existing => {
+    const linked = posted.url === '' ? existing : linkedRun(existing, 'review', { label: 'AI review', href: posted.url })
+    const verdicted = { ...linked, reviewVerdict: verdict, reviewRound: round.round }
+    return withStage(verdicted, 'review', stage => ({
+      ...stage,
+      status: 'done',
+      startedAt: stage.startedAt ?? now,
+      finishedAt: now,
+      summary: reviewSummary(verdict, input.score ?? 0, input.held ?? 0),
+      confidence: input.confidence,
+      headSha: headSha ?? stage.headSha,
+      flags: 'error' in swapped ? [...stage.flags, `Review label not swapped: ${swapped.error}`] : stage.flags,
+    }))
+  })
+  await appendLedger($, closed, {
+    event: 'review', round: round.round, verdict, score: input.score, confidence: input.confidence, held: input.held ?? 0, findings: input.findings ?? {},
+    ...(reused !== null ? { reused: true } : {}),
+  })
+  const strip = await writeStrip($, closed, ref).catch(error => ({ status: 'failed' as const, error: String(error) }))
+  return { result: JSON.stringify({ ...posted, labels: swapped, round: round.round, stage: 'review done', strip: stripState(strip) }) }
+}
+
+async function guardAllowAnswer($: EngineInterface, input: PipelineToolInput, key: string): Promise<ToolAnswer> {
+  const paths = Array.isArray(input.paths) ? input.paths : []
+  if (paths.length === 0 || !paths.every(path => typeof path === 'string' && path !== '')) return deny('"guard-allow" needs "paths", a non-empty list of paths.')
+  const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+  if (reason === '') return deny('"guard-allow" needs a "reason".')
+  const run = await changeRun($, key, existing => paths.reduce<PipelineRun>(
+    (allowed, path) => withFlagOnce(allowed, `Guarded change allowed: ${path} — ${reason}`),
+    { ...existing, guardAllowed: [...new Set([...(existing.guardAllowed ?? []), ...paths])] },
+  ))
+  await appendLedger($, run, { event: 'guard-allow', paths, reason })
+  return { result: JSON.stringify({ allowed: run.guardAllowed ?? [] }) }
+}
+
+/** The counting key of a check name: trimmed, lower-cased, inner whitespace collapsed. */
+const checkKey = (check: string): string => check.trim().toLowerCase().replace(/\s+/g, ' ')
+
+async function ciFixAnswer($: EngineInterface, input: PipelineToolInput, key: string): Promise<ToolAnswer> {
+  const check = typeof input.check === 'string' ? input.check.trim() : ''
+  if (check === '') return deny('"ci-fix" needs "check", the failing check\'s name.')
+  const counted = checkKey(check)
+  let pushes = 0
+  await changeRun($, key, existing => {
+    const known = existing.ciFixes?.[counted] ?? 0
+    pushes = known + 1
+    if (known >= CI_FIX_CAP) return withFlagOnce(existing, `CI fix cap reached: ${counted} had three fix pushes`)
+    return { ...existing, ciFixes: { ...existing.ciFixes, [counted]: pushes } }
+  })
+  if (pushes > CI_FIX_CAP) return deny(`${check} already had three fix pushes: stop; the flag is recorded.`)
+  await appendLedger($, (await read($, runs))[key], { event: 'ci-fix', check, pushes })
+  return { result: JSON.stringify({ check, pushes, left: CI_FIX_CAP - pushes }) }
+}
+
+async function prCreateAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
+  if (prRefOf(run) !== null) return deny(`this run already has a PR: ${run.prUrl}.`)
+  const title = typeof input.title === 'string' ? input.title.trim() : ''
+  if (title === '') return deny('"pr-create" needs "title".')
+  if (input.type === undefined || !PR_TYPES.includes(input.type)) return deny('"type" must be bug or feature.')
+  const bodyFile = insideCriteriaDir(run.criteriaDir, input.bodyFile ?? 'pr-body.md')
+  if (!bodyFile.ok) return deny(bodyFile.error)
+  const body = await $.fs.read(bodyFile.path).catch(() => null)
+  if (typeof body !== 'string') return deny(`cannot read the PR body at ${bodyFile.path}.`)
+  const mention = mentionRefusal([['"title"', title], ['the PR body', body]])
+  if (mention !== null) return deny(mention)
+  const resolved = await applyProfile($, key, run)
+  if (!resolved.ok) return deny(resolved.error)
+  const base = resolved.result.base
+  if (base === undefined) return deny('the run\'s base branch is unknown: call profile and check its "base".')
+  const cwd = await runCheckout($, run)
+  const created = await gh($, [
+    'pr', 'create', ...(run.repo !== undefined ? ['--repo', run.repo] : []), '--base', base, '--head', run.branch,
+    '--title', title, '--body-file', bodyFile.path, ...(input.draft === true ? ['--draft'] : []),
+  ], { cwd, ...(run.host !== undefined ? { host: run.host } : {}) })
+  if (!created.ok) return deny(`gh pr create failed: ${created.error}`)
+  const ref = parsePrUrl(created.stdout.match(PR_URL)?.[0] ?? '')
+  if (ref === null) return deny(`gh pr create named no PR: ${firstLine(created.stdout) || 'empty output'}.`)
+  const prUrl = prPageUrl(ref)
+  const profileLabels = resolved.result.profile.labels
+  const wanted = [input.type === 'bug' ? profileLabels.typeBug : profileLabels.typeFeature, profileLabels.stateReview]
+    .filter((label): label is string => label !== null)
+  const labeled = wanted.length === 0 ? null : await gh($, ['pr', 'edit', String(ref.number), '--repo', ref.slug, ...wanted.flatMap(label => ['--add-label', label])], { cwd, host: ref.host })
+  const labelError = labeled === null || labeled.ok ? null : labeled.error
+  const saved = await changeRun($, key, existing =>
+    withStage({ ...existing, prUrl }, 'pr', stage => ({
+      ...withLink(stage, { label: 'Pull request', href: prUrl }),
+      ...(labelError !== null ? { flags: [...stage.flags, `PR labels not added: ${labelError}`] } : {}),
+    })))
+  await appendLedger($, saved, { event: 'pr-create', number: ref.number, url: prUrl, draft: input.draft === true })
+  await update($, selectedKey, () => key)
+  await schedulePrRefresh($, key, 2_000)
+  const labels = labelError === null ? wanted : { error: labelError }
+  return { result: JSON.stringify({ url: prUrl, number: ref.number, labels }) }
+}
+
+/** Why the AI review does not judge the PR head the fresh fetch read; null when it does. */
+const reviewHeadRefusal = (run: PipelineRun, state: PrState | undefined): string | null => {
+  const snapshot = freshSnapshot(state)
+  if (snapshot === undefined) return `the PR head is unknown (${fetchError(state)})`
+  if (snapshot.headSha === undefined) return 'the PR head is unknown (not returned)'
+  const reviewed = run.stages.find(stage => stage.id === 'review')?.headSha
+  if (reviewed === undefined) return 'the AI review recorded no commit'
+  if (staleVerdictText(run, snapshot) === null) return null
+  return `the AI review is of ${reviewed.slice(0, 7)}, the PR head is ${snapshot.headSha.slice(0, 7)}: run the delta review first`
+}
+
+const acceptanceRefusal = (run: PipelineRun): string | null => {
+  const acceptance = run.stages.find(stage => stage.id === 'acceptance')
+  const status = acceptance?.status ?? 'pending'
+  if (status === 'skipped') return null
+  if (status !== 'done') return `acceptance is ${status}, not done or skipped`
+  return (acceptance?.criteria.length ?? 0) > 0 ? null : 'no acceptance criteria are recorded'
+}
+
+/** Why a PR may not be labelled ready to merge, one entry per failed condition. */
+const readyRefusals = (run: PipelineRun, state: PrState | undefined): string[] => {
+  const unmet = run.stages.flatMap(stage => stage.criteria).filter(criterion => criterion.met !== 'yes')
+  const verify = run.stages.find(stage => stage.id === 'verify')?.status ?? 'pending'
+  return [
+    run.risk === 'low' ? null : `merge risk is ${run.risk ?? 'not recorded'}, not low`,
+    unmet.length === 0 ? null : `criteria not met: ${unmet.map(criterion => `${criterion.text} (${criterion.met})`).join('; ')}`,
+    run.reviewVerdict === 'lgtm' ? null : `the review is not lgtm (${run.reviewVerdict ?? 'no verdict from review-post'})`,
+    run.reviewVerdict === 'lgtm' ? reviewHeadRefusal(run, state) : null,
+    verify === 'done' || verify === 'skipped' ? null : `verify is ${verify}, not done or skipped`,
+    acceptanceRefusal(run),
+  ].filter((reason): reason is string => reason !== null)
+}
+
+async function labelsAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
+  const ref = prRefOf(run)
+  if (ref === null) return deny('this run has no PR.')
+  const state = input.state
+  if (state === undefined || !(state in STATE_LABELS)) return deny(`"state" must be one of ${Object.keys(STATE_LABELS).join(', ')}.`)
+  const fetched = await refreshPr($, key, { fresh: true, reason: 'tool' })
+  if (state === 'ready') {
+    const refusals = readyRefusals(run, fetched)
+    if (refusals.length > 0) return deny(`"ready" refused: ${refusals.join('; ')}.`)
   }
-  await refreshPr($, key, { fresh: true, reason: 'tool' })
-  return { result: JSON.stringify({ ...posted, labels: swapped }) }
+  const labels = run.labels ?? (await applyProfile($, key, run).then(resolved => (resolved.ok ? resolved.result.profile.labels : undefined)))
+  if (labels === undefined) return deny('the run has no profile labels: call profile first.')
+  const field = STATE_LABELS[state]
+  const label = labels[field]
+  const others = Object.values(STATE_LABELS).map(other => labels[other])
+    .filter(other => other !== null && other.toLowerCase() !== label?.toLowerCase())
+  const onPr = labelsOnPr(others, freshSnapshot(fetched)?.labels ?? null)
+  const removed = onPr ?? []
+  const added = label === null ? [] : [label]
+  const answer = {
+    added,
+    removed,
+    ...(onPr === null ? { labelsUnknown: true } : {}),
+    ...(label === null ? { skipped: `${field} is null in the profile` } : {}),
+  }
+  if (added.length === 0 && removed.length === 0) return { result: JSON.stringify(answer) }
+  const argv = ['pr', 'edit', String(ref.number), '--repo', ref.slug, ...added.flatMap(name => ['--add-label', name]), ...removed.flatMap(name => ['--remove-label', name])]
+  const edited = await gh($, argv, { host: ref.host, ...(run.cwd !== undefined ? { cwd: run.cwd } : {}) })
+  if (!edited.ok) return deny(`labels not changed: ${edited.error}`)
+  await schedulePrRefresh($, key, 2_000)
+  return { result: JSON.stringify(answer) }
+}
+
+/** The run's GitHub issue: from its ticket url, else a `#123` or `owner/name#123` ticket on the run's repo. */
+const issueOf = (run: PipelineRun): { slug: string; number: string } | null => {
+  const fromUrl = ISSUE_URL.exec(run.ticketUrl ?? '')
+  if (fromUrl?.[1] !== undefined && fromUrl[2] !== undefined) return { slug: fromUrl[1], number: fromUrl[2] }
+  const fromTicket = ISSUE_TICKET.exec(run.ticket ?? '')
+  const slug = fromTicket?.[1] ?? run.repo
+  return fromTicket?.[2] === undefined || slug === undefined ? null : { slug, number: fromTicket[2] }
+}
+
+/** Whether this session's gh takes `--attach` on a comment, probed with `gh pr comment --help`; only a probe that ran is kept. */
+async function canAttach($: EngineInterface, cwd: string | undefined): Promise<boolean> {
+  const known = await read($, ghAttach)
+  if (known !== null) return known
+  const help = await gh($, ['pr', 'comment', '--help'], cwd !== undefined ? { cwd } : {})
+  if (!help.ok) return false
+  const supported = help.stdout.includes('--attach')
+  await update($, ghAttach, () => supported)
+  return supported
+}
+
+/** `path` relative to the absolute `dir`: `./a.png`, `./e2e/a.png`, `../a.png`. */
+const relativeTo = (dir: string, path: string): string => {
+  const from = dir.split('/').filter(part => part !== '')
+  const to = path.split('/').filter(part => part !== '')
+  let shared = 0
+  while (shared < from.length && shared < to.length - 1 && from[shared] === to[shared]) shared += 1
+  const up = from.length - shared
+  return `${up === 0 ? './' : '../'.repeat(up)}${to.slice(shared).join('/')}`
+}
+
+async function commentAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
+  if (input.target === undefined || !COMMENT_TARGETS.includes(input.target)) return deny('"target" must be pr or issue.')
+  if (input.stage !== undefined && !isStageId(input.stage)) return deny(`"stage" must be one of ${STAGES.map(s => s.id).join(', ')}.`)
+  const file = insideCriteriaDir(run.criteriaDir, typeof input.file === 'string' ? input.file : '')
+  if (!file.ok) return deny(`"file": ${file.error}`)
+  const attached = Array.isArray(input.attach) ? input.attach.map(path => insideCriteriaDir(run.criteriaDir, typeof path === 'string' ? path : '')) : []
+  const outside = attached.find(path => !path.ok)
+  if (outside !== undefined && !outside.ok) return deny(`"attach": ${outside.error}`)
+  const attach = attached.flatMap(path => (path.ok ? [path.path] : []))
+  const body = await $.fs.read(file.path).catch(() => null)
+  if (typeof body !== 'string') return deny(`cannot read the comment at ${file.path}.`)
+  const mention = mentionRefusal([['the comment', body]])
+  if (mention !== null) return deny(mention)
+  const issue = input.target === 'issue' ? issueOf(run) : null
+  if (input.target === 'issue' && run.tracker !== 'github') {
+    return deny(`the ${run.tracker ?? 'unknown'} tracker has no engine comment: post it with that tracker's own tool`)
+  }
+  if (input.target === 'issue' && issue === null) return deny('the run\'s ticket names no GitHub issue.')
+  const ref = prRefOf(run)
+  if (input.target === 'pr' && ref === null) return deny('this run has no PR.')
+  const [noun, number, slug] = issue !== null ? ['issue', issue.number, issue.slug] : ['pr', String(ref?.number), ref?.slug ?? '']
+  const cwd = file.path.slice(0, file.path.lastIndexOf('/')) || '/'
+  const isAttaching = attach.length > 0 && (await canAttach($, cwd))
+  const flags = isAttaching ? attach.flatMap(path => ['--attach', `${relativeTo(cwd, path)}#${path.slice(path.lastIndexOf('/') + 1)}`]) : []
+  const posted = await gh($, [noun, 'comment', number, '--repo', slug, '--body-file', file.path, ...flags], {
+    host: ref?.host ?? run.host ?? 'github.com', cwd,
+  })
+  if (!posted.ok) return deny(`comment not posted: ${posted.error}`)
+  const url = posted.stdout.match(ANY_URL)?.[0] ?? ''
+  const stageId = input.stage ?? currentStageId(run) ?? 'proof'
+  if (url !== '') await changeRun($, key, existing => withStage(existing, stageId, stage => withLink(stage, { label: input.label ?? 'Comment', href: url })))
+  const skipped = attach.length > 0 && !isAttaching ? { attachSkipped: 'this gh has no --attach', skippedPaths: attach } : {}
+  return { result: JSON.stringify({ url, ...skipped }) }
+}
+
+/** The paths `git status --porcelain` lists that are not untracked. */
+const trackedChanges = (porcelain: string): string[] =>
+  porcelain.split('\n').filter(line => line.trim() !== '' && !line.startsWith('??')).map(line => line.slice(3))
+
+async function unmergedPaths($: EngineInterface, cwd: string): Promise<string[]> {
+  const unmerged = await git($, ['diff', '--name-only', '--diff-filter=U'], cwd)
+  return unmerged.ok ? unmerged.stdout.split('\n').map(line => line.trim()).filter(line => line !== '') : []
+}
+
+async function syncAnswer($: EngineInterface, key: string, run: PipelineRun): Promise<ToolAnswer> {
+  const cwd = await runCheckout($, run)
+  if ((await currentBranch($, cwd)) !== run.branch) return deny(`no checkout holds branch ${run.branch}`)
+  if ((await git($, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], cwd)).ok) {
+    return { result: JSON.stringify({ synced: false, merging: true, conflicts: await unmergedPaths($, cwd) }) }
+  }
+  const status = await git($, ['status', '--porcelain'], cwd)
+  if (!status.ok) return deny(`git status failed: ${status.error}`)
+  const dirty = trackedChanges(status.stdout)
+  if (dirty.length > 0) return deny(`the checkout has uncommitted changes (${dirty.join(', ')}): commit or stash them, then sync.`)
+  const resolved = await applyProfile($, key, run)
+  if (!resolved.ok) return deny(resolved.error)
+  const base = resolved.result.base
+  if (base === undefined) return deny('the run\'s base branch is unknown: call profile and check its "base".')
+  const fetched = await git($, ['fetch', 'origin', base], cwd)
+  if (!fetched.ok) return deny(`git fetch origin ${base} failed: ${fetched.error}`)
+  const behind = await git($, ['rev-list', '--count', `HEAD..origin/${base}`], cwd)
+  const behindBy = behind.ok ? Number.parseInt(behind.stdout.trim(), 10) || 0 : 0
+  const saved = (await read($, runs))[key]
+  if (behind.ok && behindBy === 0) {
+    await appendLedger($, saved, { event: 'sync', base, behindBy: 0, synced: true })
+    return { result: JSON.stringify({ synced: true, upToDate: true }) }
+  }
+  const merged = await git($, ['merge', '--no-edit', `origin/${base}`], cwd)
+  if (merged.ok) {
+    const head = await git($, ['rev-parse', 'HEAD'], cwd)
+    await appendLedger($, saved, { event: 'sync', base, behindBy, synced: true })
+    return { result: JSON.stringify({ synced: true, head: head.ok ? head.stdout.trim() : null, behindBy }) }
+  }
+  const conflicts = await unmergedPaths($, cwd)
+  if (conflicts.length === 0) return deny(`git merge origin/${base} failed: ${merged.error}`)
+  await appendLedger($, saved, { event: 'sync', base, behindBy, synced: false, conflicts })
+  return { result: JSON.stringify({ synced: false, conflicts }) }
+}
+
+async function ledgerAnswer($: EngineInterface, input: PipelineToolInput, run: PipelineRun): Promise<ToolAnswer> {
+  if (run.criteriaDir === undefined) return deny('the run has no criteriaDir: call profile first.')
+  const path = ledgerPath(run.criteriaDir)
+  const text = await $.fs.read(path).catch(() => '')
+  const summary = summarizeLedger(typeof text === 'string' ? text : '')
+  return { result: JSON.stringify(input.detail === 'full' ? { ...summary, file: path } : summary) }
 }
 
 type BatchEntry = string | unknown
@@ -435,6 +828,8 @@ async function threadAnswer($: EngineInterface, input: PipelineToolInput, key: s
     return { result: `Resolved ${input.threadId}.` }
   }
   if (!input.body) return deny('"pr-reply" needs body.')
+  const mention = mentionRefusal([['"body"', input.body]])
+  if (mention !== null) return deny(mention)
   const replied = await replyToThread($, ref, input.threadId, input.body, run?.cwd)
   if (!replied.ok) return deny(replied.error)
   const resolved = input.resolve === true ? await resolveThread($, ref, input.threadId, run?.cwd) : null
@@ -493,6 +888,13 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
   if (input.action === 'strip') return stripAnswer($, before)
   if (input.action === 'review-prepare') return reviewPrepareAnswer($, input, key, before)
   if (input.action === 'review-post') return reviewPostAnswer($, input, key, before)
+  if (input.action === 'guard-allow') return guardAllowAnswer($, input, key)
+  if (input.action === 'ci-fix') return ciFixAnswer($, input, key)
+  if (input.action === 'pr-create') return prCreateAnswer($, input, key, before)
+  if (input.action === 'labels') return labelsAnswer($, input, key, before)
+  if (input.action === 'comment') return commentAnswer($, input, key, before)
+  if (input.action === 'sync') return syncAnswer($, key, before)
+  if (input.action === 'ledger') return ledgerAnswer($, input, before)
 
   const prUrl = repairedPrUrl(input.prUrl)
   if (!isStageId(input.stage)) return deny(`"stage" must be one of ${STAGES.map(s => s.id).join(', ')}.`)
@@ -767,6 +1169,98 @@ export async function afterBash($: EngineInterface, command: string, stdout: str
   await schedulePrRefresh($, resolved.key, 3_000)
 }
 
+type PushTarget = { dir: string; branch: string; key: string; run: PipelineRun }
+
+/** The session's one unfinished run, for a push whose checkout has no branch to name its run; null unless there is exactly one. */
+async function sessionPushTarget($: EngineInterface): Promise<PushTarget | null> {
+  const scope = await sessionScope($)
+  const mine = Object.values(await read($, runs)).filter(run => isSessionKey(run.key, scope) && isUnfinished(run))
+  const run = mine.length === 1 ? mine[0] : undefined
+  if (run === undefined) return null
+  return { dir: await runCheckout($, run), branch: run.branch, key: run.key, run }
+}
+
+/** The unfinished run each `git push` in the command pushes from, in order; pushes from no run's checkout are left out. */
+async function pushTargets($: EngineInterface, command: string): Promise<PushTarget[]> {
+  const home = await $.env.get('HOME').catch(() => undefined)
+  const dirs = pushDirs(command, await $.session.cwd(), home)
+  if (dirs.length === 0) return []
+  await followStoreOnce($)
+  const targets: PushTarget[] = []
+  for (const dir of dirs) {
+    const branch = dir === null ? null : await currentBranch($, dir)
+    if (dir === null || branch === null) {
+      const fallback = await sessionPushTarget($)
+      if (fallback !== null) targets.push(fallback)
+      continue
+    }
+    if (!Object.values(await read($, runs)).some(run => run.branch === branch && isUnfinished(run))) continue
+    const repo = await repoFor($, dir)
+    const key = await runKeyOf($, repo?.slug ?? null, branch)
+    const run = (await read($, runs))[key]
+    if (run !== undefined && isUnfinished(run)) targets.push({ dir, branch, key, run })
+  }
+  return targets
+}
+
+/** Ledgers each `git push` in a command that ran and succeeded from the checkout of an unfinished run. */
+export async function ledgerPush($: EngineInterface, command: string): Promise<void> {
+  for (const { dir, branch, run } of await pushTargets($, command)) await appendLedger($, run, { event: 'push', dir, branch })
+}
+
+export type FinishedAgent = { agentId: string; durationMs: number; usage?: TurnUsage }
+
+/** Ledgers a finished subagent turn on the session's most recently updated unfinished run: its tokens, time and the engine's cost estimate. */
+export async function ledgerAgent($: EngineInterface, finished: FinishedAgent): Promise<void> {
+  const scope = await sessionScope($)
+  const run = Object.values(await read($, runs))
+    .filter(candidate => isSessionKey(candidate.key, scope) && isUnfinished(candidate))
+    .sort((a, b) => b.updatedAt - a.updatedAt)[0]
+  if (run === undefined || run.criteriaDir === undefined) return
+  const info = (await $.agent.list().catch(() => [])).find(agent => agent.id === finished.agentId)
+  const usage = finished.usage
+  const model = usage?.model ?? info?.model
+  await appendLedger($, run, {
+    event: 'agent',
+    agentId: finished.agentId,
+    ...(info !== undefined ? { type: info.type, description: info.description } : {}),
+    ...(model !== undefined ? { model } : {}),
+    durationMs: finished.durationMs,
+    inputTokens: usage?.input_tokens ?? 0,
+    outputTokens: usage?.output_tokens ?? 0,
+    cacheReadTokens: usage?.cache_read_input_tokens ?? 0,
+    cacheCreationTokens: usage?.cache_creation_input_tokens ?? 0,
+    ...(info?.cost !== undefined ? { estimatedCostUsd: info.cost.usd } : {}),
+  })
+}
+
+const GUARD_WAYS = 'take the change out of the branch, or, when the ticket asks for it, call the pipeline tool with { action: "guard-allow", paths, reason }.'
+
+/** Why one push from a run's checkout must not run, read fresh; an unreadable guard is flagged on the run once. */
+async function pushRefusal($: EngineInterface, { dir, branch, key, run }: PushTarget): Promise<string | null> {
+  const resolved = await applyProfile($, key, { ...run, cwd: dir })
+  const allowed = (await read($, runs))[key]?.guardAllowed ?? []
+  if (!resolved.ok || resolved.result.guard === 'unknown') {
+    const why = resolved.ok ? resolved.result.guardReason ?? 'unknown' : resolved.error
+    await changeRun($, key, existing => withUncheckedGuardFlag(existing, why))
+    if (allowed.includes('*')) return null
+    return `pr-pipeline: push refused: the guarded files of ${branch} cannot be read (${why}), so none can be ruled out. ` +
+      'Get the base fetched and push again, or call the pipeline tool with { action: "guard-allow", paths: ["*"], reason }.'
+  }
+  const blocked = (resolved.result.newGuarded ?? []).filter(path => !allowed.includes(path))
+  if (blocked.length === 0) return null
+  return `pr-pipeline: push refused: ${branch} changes guarded files the run did not start with: ${blocked.join(', ')}. To push, ${GUARD_WAYS}`
+}
+
+/** Why a command must not run: the first of its pushes from an unfinished run's checkout that the guard refuses; null to let it run. */
+export async function pushGuardRefusal($: EngineInterface, command: string): Promise<string | null> {
+  for (const target of await pushTargets($, command)) {
+    const refusal = await pushRefusal($, target)
+    if (refusal !== null) return refusal
+  }
+  return null
+}
+
 export const TOOL_DESCRIPTION =
   'Records progress of the PR pipeline the pr-pipeline:run skill drives, keyed by repo and branch. ' +
   'action "start" opens a run (ticket, ticketUrl, tracker, title, repo, tier S|M|L, prUrl); ' +
@@ -786,11 +1280,18 @@ export const TOOL_DESCRIPTION =
   'action "settings" returns the review settings and detected tools; "set" writes settings ' +
   '(reviewer claude|codex|opencode|custom; review_command, the custom reviewer\'s shell command, is returned but only a person sets it, and custom is refused without one). ' +
   'action "profile" resolves the repo profile (.pr-pipeline.json, then .claude/pr-pipeline.json, else discovery from gh and the build files), ' +
-  'fills every default, creates the criteria directory and returns { source, path?, fromBase?, discovered?, base?, baseRef?, changedGuarded?, newGuarded?, profile, criteriaDir }; ' +
-  '"detail": "guard" keeps only base, baseRef, changedGuarded, newGuarded. ' +
-  'base is the run\'s PR base, else the default branch; baseRef (origin/<base>) is fetched on every call; ' +
-  'a tracked profile file the branch changes is read from baseRef (fromBase), one the branch adds is ignored; changedGuarded lists the rule-setting or secret-shaped files the branch changes, ' +
-  'newGuarded those not there at the run\'s first profile call. ' +
+  'fills every default, creates the criteria directory and returns ' +
+  '{ source, path?, fromBase?, discovered?, base?, guard, guardReason?, baseStale?, baseRef?, changedGuarded?, newGuarded?, profile, criteriaDir }; ' +
+  '"detail": "guard" keeps only guard, guardReason, baseStale, base, baseRef, changedGuarded, newGuarded. ' +
+  'base is the run\'s PR base, else the default branch; baseRef (origin/<base>) is fetched on every call, and when it cannot be the existing origin/<base>, then the local <base>, is used with baseStale ' +
+  '(the engine then flags the run once); guard "unknown" (with guardReason) means the guarded files could not be read, never that none changed, and flags the run once; ' +
+  'with it unknown the profile\'s criteriaDir is ignored for the default, and a criteriaDir of /, home or above is refused. ' +
+  'A tracked profile file the branch changes is read from baseRef (fromBase), one the branch adds is ignored; changedGuarded lists the rule-setting or secret-shaped files ' +
+  'the branch changes, untracked ones included, newGuarded those not there at a profile call before implement started (all of them when there was none). ' +
+  'Every git push in a Bash command (git -C <dir> push, cd <dir> && git push, wrappers and env prefixes too; never quoted text or heredoc bodies) from the checkout of a run\'s branch ' +
+  'is refused while newGuarded holds a path not allowed, or the guard is unknown; a push from no branch is checked against the session\'s one unfinished run. ' +
+  'action "guard-allow" (paths, reason, both required) lets those paths through and flags the run; paths ["*"] allows an unknown guard: { allowed }. ' +
+  'action "ci-fix" (check, compared trimmed and case-insensitively) counts a fix push for a failing check before it is made: { check, pushes, left }; the fourth is refused and flags the run. ' +
   '"save": true writes a discovered profile as .pr-pipeline.json (left untracked), refused when a profile file exists. ' +
   'A review, acceptance or proof set to done records the commit it judged: "sha", else the PR head, else HEAD. ' +
   'action "close" closes the run. action "status" returns the run with each stage cut to status, verdict, flags and counts; "detail": "full" returns it whole. ' +
@@ -799,10 +1300,19 @@ export const TOOL_DESCRIPTION =
   'A "stage" call also takes "criteria" [{criterion, met, evidence?}] and "links" [{label, href}], applied as that many criterion and link calls. ' +
   'Closing review, verify, acceptance, risk or proof on a run with a PR rebuilds the PR body\'s pipeline-status strip; action "strip" does it on demand. ' +
   'action "batch" runs "calls" (tool inputs, each inheriting "branch") in order and stops at the first refusal: { ran, results, stopped?: { at, reason } }; batches do not nest. ' +
-  'action "review-prepare" ("since"?: a sha for a delta review) writes <criteriaDir>/review-context.md and copies the rule files from the base into <criteriaDir>/rules: ' +
+  'action "review-prepare" ("since"?: a sha for a delta review) refuses a checkout whose HEAD is not the PR head, then writes <criteriaDir>/review-context.md and copies the rule files from the base into <criteriaDir>/rules: ' +
   '{ context, base, files, rules, round, diffBytes, diffLines, missing }. ' +
-  'action "review-post" (verdict lgtm|changes_requested) posts <criteriaDir>/review.json as one review, links the findings table to the comments and swaps the AI labels: ' +
-  '{ url, event, comments, linked, refused, downgraded?, labels }.'
+  'action "review-post" (verdict lgtm|changes_requested, score 1-5, confidence, held?, findings? { high, medium, low }) posts <criteriaDir>/review.json as one review, ' +
+  'links the findings table to the comments, swaps the AI labels and closes stage review as done with the summary, confidence, head, verdict and round; ' +
+  'an AI review already posted for the PR head is reused (reused: true), never posted twice; it is refused when three AI reviews are already on the PR, or the reviews cannot be listed, unless "override" is true: ' +
+  '{ url, event, comments, linked, refused, downgraded?, reused?, labels, round, stage, strip }. ' +
+  'action "pr-create" (title, type bug|feature, bodyFile? in <criteriaDir>, default pr-body.md, draft?) opens the run\'s PR on its base after the push, adds the type and review labels (a failure flags stage pr), never reviewers: { url, number, labels }. ' +
+  'action "labels" (state review|verified|ready|needsWork) sets that state label and removes the others the PR carries (case-insensitive; none when its labels are unknown, labelsUnknown); a null profile label is skipped; ' +
+  'ready needs low risk, every criterion yes, an lgtm review-post of the current PR head, verify done or skipped, and acceptance skipped or done with criteria: { added, removed, labelsUnknown?, skipped? }. ' +
+  'action "comment" (target pr|issue, file in <criteriaDir>, stage?, label?, attach? paths in <criteriaDir>, attached relative to the file\'s directory) posts the file and links it on the stage; issue is for a github tracker only: { url, attachSkipped? }. ' +
+  'action "sync" merges origin/<base> into the run\'s clean checkout, never pushing or aborting; a merge already in progress answers merging: { synced, head?, behindBy?, upToDate?, merging?, conflicts? }. ' +
+  'action "ledger" summarizes <criteriaDir>/ledger.jsonl: stage times and attempts, distinct agents, turns and tokens, pushes, reviews, outside findings; "detail": "full" adds its path. ' +
+  'A title, body, reply, comment or review that mentions an @login or @org/team outside backticks is refused.'
 
 export const INPUT_SCHEMA = {
   type: 'object',
@@ -813,12 +1323,12 @@ export const INPUT_SCHEMA = {
     ticket: { type: 'string' },
     ticketUrl: { type: 'string' },
     tracker: { type: 'string', enum: [...TRACKERS] },
-    title: { type: 'string' },
+    title: { type: 'string', description: 'start: the run title; pr-create: the PR title' },
     prUrl: { type: 'string' },
     replace: { type: 'boolean', description: 'start: drop another ticket\'s unfinished run on this branch' },
     tier: { type: 'string', enum: [...TIERS], description: 'Difficulty tier from triage' },
     risk: { type: 'string', enum: [...RISKS], description: 'Merge risk verdict' },
-    stage: { type: 'string', enum: STAGES.map(stage => stage.id) },
+    stage: { type: 'string', enum: STAGES.map(stage => stage.id), description: 'stage, link, unlink; comment: where the link goes, default the current stage' },
     status: { type: 'string', enum: [...STATUSES] },
     summary: { type: 'string', description: 'One line shown on the stage row' },
     did: { type: ['string', 'array'], items: { type: 'string' }, description: 'One thing the stage did, or a list, for a developer skimming' },
@@ -827,7 +1337,7 @@ export const INPUT_SCHEMA = {
     criterion: { type: 'string', description: 'An acceptance criterion, with met and evidence' },
     met: { type: 'string', enum: [...METS] },
     evidence: { type: 'string', description: 'Test name, screenshot path, log line, row' },
-    confidence: { type: 'number', minimum: 0, maximum: 100, description: 'A percentage: 92, not 0.92' },
+    confidence: { type: 'number', minimum: 0, maximum: 100, description: 'A percentage: 92, not 0.92; required by review-post, which refuses one outside 0-100' },
     label: { type: 'string' },
     href: { type: 'string' },
     backend: { type: 'string', enum: [...BACKENDS], description: 'Harness that ran the stage' },
@@ -837,7 +1347,7 @@ export const INPUT_SCHEMA = {
     threadId: { type: 'string', description: 'pr-reply, pr-resolve: review thread id' },
     body: { type: 'string', description: 'pr-reply: the reply' },
     resolve: { type: 'boolean', description: 'pr-reply: resolve the thread after replying' },
-    detail: { type: 'string', enum: [...DETAILS], description: 'status, pr: summary (default) or full; pr: threads; profile: guard' },
+    detail: { type: 'string', enum: [...DETAILS], description: 'status, pr: summary (default) or full; pr: threads; profile: guard; ledger: full' },
     save: { type: 'boolean', description: 'profile: write a discovered profile as .pr-pipeline.json' },
     sha: { type: 'string', description: 'stage: the commit a done review, acceptance or proof judged; defaults to the PR head' },
     criteria: {
@@ -857,6 +1367,24 @@ export const INPUT_SCHEMA = {
     calls: { type: 'array', items: { type: 'object' }, description: 'batch: tool inputs run in order' },
     since: { type: 'string', description: 'review-prepare: review only the commits after this sha' },
     verdict: { type: 'string', enum: [...VERDICTS], description: 'review-post' },
+    score: { type: 'integer', minimum: 1, maximum: 5, description: 'review-post: the review\'s score' },
+    held: { type: 'integer', minimum: 0, description: 'review-post: findings held back from the review' },
+    findings: {
+      type: 'object',
+      description: 'review-post: posted findings by severity',
+      properties: { high: { type: 'integer', minimum: 0 }, medium: { type: 'integer', minimum: 0 }, low: { type: 'integer', minimum: 0 } },
+    },
+    override: { type: 'boolean', description: 'review-post: post past the three-review round cap, or when the reviews cannot be listed' },
+    paths: { type: 'array', items: { type: 'string' }, description: 'guard-allow: guarded paths to let through; ["*"] allows an unknown guard' },
+    reason: { type: 'string', description: 'guard-allow: why the change is allowed' },
+    check: { type: 'string', description: 'ci-fix: the failing check a fix push is for; counted trimmed and case-insensitively' },
+    type: { type: 'string', enum: [...PR_TYPES], description: 'pr-create: picks the type label' },
+    bodyFile: { type: 'string', description: 'pr-create: the body file inside the criteria dir; defaults to pr-body.md' },
+    draft: { type: 'boolean', description: 'pr-create: open the PR as a draft' },
+    state: { type: 'string', enum: Object.keys(STATE_LABELS), description: 'labels: the state label to set' },
+    target: { type: 'string', enum: [...COMMENT_TARGETS], description: 'comment: the run\'s PR or its GitHub issue' },
+    file: { type: 'string', description: 'comment: the body file inside the criteria dir' },
+    attach: { type: 'array', items: { type: 'string' }, description: 'comment: files inside the criteria dir to attach' },
     set: {
       type: 'object',
       description: 'settings: fields to write',

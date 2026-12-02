@@ -78,7 +78,7 @@ Two rules for the pass:
 
 ## Asking, and what follows
 
-Post `<criteriaDir>/definition-notes.md` as a ticket comment headed "Pipeline definition notes" (the text tracker has no comment) and `link` it to stage 1. Show the Recommended reading, the chosen design option and the "For a person" questions in a short message, then put one question into the stage-1 question: `Definition: Build as proposed / Stop here`. Free text through Other is an answer to fold in. This question stands in for the spec check.
+Post `<criteriaDir>/definition-notes.md`, headed `## Pipeline definition notes`, as the ticket comment (`trackers.md`; the text tracker has none). Show the Recommended reading, the chosen design option and the "For a person" questions in a short message, then put one question into the stage-1 question: `Definition: Build as proposed / Stop here`. Free text through Other is an answer to fold in. This question stands in for the spec check.
 
 - **Build as proposed.** The notes' Criteria go into `<criteriaDir>/acceptance.md` marked `(derived)`. The readings not taken go under the spec's **Stays as it is**, each default taken under **Decisions** marked `(assumed)`, and the design under the spec's **Design** section (`spec-format.md`). Record `note: "Definition confirmed: <the reading, in a few words>"`.
 - **Stop here.** Close stage 1 `failed` with summary `Stopped: ticket needs product definition` (or `needs a design`, or both) and end the turn. The notes are on the ticket for whoever defines it; `/pipeline` on the ticket again starts over.

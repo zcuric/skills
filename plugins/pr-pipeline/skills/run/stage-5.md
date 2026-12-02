@@ -1,8 +1,6 @@
 # Stage 5: address
 
-Defects e2e found are not fixed here: they go back to the e2e run in 6c, after this stage's push.
-
-Read the threads with `{ action: "pr", fresh: true, detail: "threads" }`: every unresolved thread, with its comments. The fixes run in one subagent at the route's stage-5 model and effort; it commits and does not push. This session runs the guard check, pushes, replies and records the stage.
+Read the threads with `{ action: "pr", fresh: true, detail: "threads" }`: every unresolved thread, with its comments. The fixes run in one subagent at the route's stage-5 model and effort; it commits and does not push. This session pushes, replies and records the stage.
 
 ## AI threads
 
@@ -27,6 +25,6 @@ A thread from a person is not an AI finding, and the pipeline never resolves it.
 
 ## Recording and closing
 
-Each thread and each held finding is one `did` that ends with what happened, since this is how the reviewer's noise gets measured: `src/orders/total.ts:42 · fixed`, `· rejected: wrong`, `· rejected: intentional`, `· left: pre-existing`. Collect them and send them as one `did` list on the closing call, with the notes and flags; the stage summary counts them (`4 fixed · 1 rejected`).
+Each thread and each held finding is one `did` that ends with what happened, which is how the reviewer's noise gets measured: `src/orders/total.ts:42 · fixed`, `· rejected: wrong`, `· rejected: intentional`, `· left: pre-existing`. Collect them and send them as one `did` list on the closing call, with the notes and flags; the stage summary counts them (`4 fixed · 1 rejected`).
 
 Run `lint` and the touched tests before the push. End with `{ action: "pr", fresh: true }`; a failing check or a base that moved is handled as `ci.md` says.

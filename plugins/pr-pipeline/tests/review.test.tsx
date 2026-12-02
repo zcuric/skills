@@ -1,10 +1,11 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { boot, fakeFs, PR_URL, prRoutes, prThread, prView, ran, START, TOOL } from './kit'
+import { boot, fakeFs, ledgerOf, PR_URL, prRoutes, prThread, prView, ran, START, TOOL } from './kit'
 import type { PrWorld, Route } from './kit'
 
 const FORK = 'f'.repeat(40)
+const HEAD = 'a'.repeat(40)
 const DIR = '/home/dev/.claude/pipeline/o-r/ABC-1'
 const REPO_VIEW = { nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' }, squashMergeAllowed: true, rebaseMergeAllowed: false, mergeCommitAllowed: false }
 const PROFILE = {
@@ -27,12 +28,15 @@ const stageOf = async ($: Engine, branch: string, id: string) =>
 const repoRoutes = (extra: Route[] = []): Route[] => [
   ...extra,
   [['gh', 'repo', 'view'], { stdout: JSON.stringify(REPO_VIEW) }],
+  [['git', 'branch', '--show-current'], { stdout: 'feature/abc-1\n' }],
+  [['git', 'rev-parse', 'HEAD'], { stdout: `${HEAD}\n` }],
   [['git', 'rev-parse', '--show-toplevel'], { stdout: '/repo\n' }],
   [['git', 'fetch', '--quiet', 'origin', 'main'], {}],
   [['git', 'rev-parse', '--verify', '--quiet', 'origin/main'], { stdout: 'b'.repeat(40) }],
   [['git', 'merge-base', 'origin/main', 'HEAD'], { stdout: `${FORK}\n` }],
   [['git', 'diff', '--name-only', '--no-renames', 'abc1234', 'HEAD'], { stdout: 'app/Http/Foo.php\n' }],
   [['git', 'diff', '--name-only', '--no-renames', FORK], { stdout: 'app/Http/Foo.php\n.ai/rules/app.md\n' }],
+  [['git', 'ls-files', '--others', '--exclude-standard'], {}],
   [['git', 'diff', '--numstat'], { stdout: '3\t1\tapp/Http/Foo.php\n-\t-\timg.png\n' }],
   [['git', 'diff'], { stdout: 'diff --git a/x b/x\n+y\n' }],
   [['git', 'show'], argv => {
@@ -197,7 +201,7 @@ test('a body without markers is left alone, and a failed strip write never fails
 
 test('review-prepare writes the context file and copies the rules from the base, never answering the diff', async ($, on) => {
   const world: PrWorld = {
-    view: prView(),
+    view: prView({ headRefOid: HEAD }),
     threads: [prThread('T1', '🔴 **[high] Null check missing**\n\nDetails'), prThread('T2', 'plain remark', { isResolved: true })],
   }
   const { calls } = boot(on, repoRoutes([
@@ -270,6 +274,25 @@ test('review-prepare reports a diff over the read cap at the cap, with its line 
   expect(answer.diffBytes).toBe(4194304)
   expect(answer.diffLines).toBe(4)
   expect(answer.missing).toContain('diff size: over 4 MiB')
+  expect(answer.missing).toContain('PR head: not returned, so the checkout was not compared with it')
+})
+
+test('review-prepare refuses a checkout that is not at the PR head, or that does not hold the branch', async ($, on) => {
+  const world: PrWorld = { view: prView({ headRefOid: 'b'.repeat(40) }), threads: [] }
+  const checkout = { branch: 'feature/abc-1' }
+  const files: Record<string, string> = { '/repo/.pr-pipeline.json': JSON.stringify(PROFILE) }
+  boot(on, repoRoutes([[['git', 'branch', '--show-current'], () => ({ stdout: `${checkout.branch}\n` })], ...prRoutes(world)]))
+  mock.store(on)
+  fakeFs(on, files)
+  await $.session.start(START)
+  const branch = 'feature/abc-1'
+  await $.tool.call({ tool: TOOL, action: 'start', branch, ticket: 'ABC-1', prUrl: PR_URL })
+
+  expect((await $.tool.call({ tool: TOOL, action: 'review-prepare', branch })).deny).toBe('pr-pipeline: checkout HEAD aaaaaaa is not the PR head bbbbbbb: ' +
+    'push the branch or check out the PR head, then call review-prepare again.')
+  checkout.branch = 'main'
+  expect((await $.tool.call({ tool: TOOL, action: 'review-prepare', branch })).deny).toBe('pr-pipeline: no checkout holds branch feature/abc-1')
+  expect(files[`${DIR}/review-context.md`]).toBeUndefined()
 })
 
 test('review-post posts one review, retries without a refused comment, links the table and swaps the labels', async ($, on) => {
@@ -294,6 +317,7 @@ test('review-post posts one review, retries without a refused comment, links the
       return { stdout: '{}' }
     }],
     [['gh', 'pr', 'edit'], { stdout: '' }],
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews?per_page=100'], { stdout: '[]' }],
     ...prRoutes(world),
   ]))
   mock.store(on)
@@ -311,18 +335,18 @@ test('review-post posts one review, retries without a refused comment, links the
   const branch = 'feature/abc-1'
   await $.tool.call({ tool: TOOL, action: 'start', branch, ticket: 'ABC-1', prUrl: PR_URL })
 
-  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'changes_requested' })).deny)
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'changes_requested' , score: 3, confidence: 80 })).deny)
     .toBe('pr-pipeline: the run has no criteriaDir: call profile or review-prepare first.')
   await $.tool.call({ tool: TOOL, action: 'profile', branch })
-  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'changes_requested' })).deny).toBe('pr-pipeline: review.json not found')
-  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'maybe' })).deny).toMatch(/"verdict" must be one of lgtm, changes_requested/)
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'changes_requested' , score: 3, confidence: 80 })).deny).toBe('pr-pipeline: review.json not found')
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'maybe' , score: 3, confidence: 80 })).deny).toMatch(/"verdict" must be one of lgtm, changes_requested/)
 
   files[`${DIR}/review.json`] = JSON.stringify({
     event: 'COMMENT',
     body,
     comments: [{ path: 'app/a.ts', line: 9, side: 'RIGHT', body: 'Null check' }, { path: 'app/b.ts', line: 3, body: 'Typo' }],
   })
-  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'changes_requested' })).result))
+  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'changes_requested' , score: 3, confidence: 80 })).result))
   expect(answer).toEqual({
     url: reviewUrl,
     event: 'COMMENT',
@@ -330,6 +354,9 @@ test('review-post posts one review, retries without a refused comment, links the
     linked: true,
     refused: ['app/b.ts:3'],
     labels: { added: ['ai: changes'], removed: ['ai: lgtm'] },
+    round: 1,
+    stage: 'review done',
+    strip: 'no markers',
   })
   expect(posts.map(post => post.comments.length)).toEqual([2, 1])
   expect(puts).toHaveLength(1)
@@ -344,6 +371,7 @@ test('review-post reports a review GitHub refuses outright, and swaps nothing', 
   const { calls } = boot(on, repoRoutes([
     [['gh', 'api', '-X', 'POST', 'repos/o/r/pulls/42/reviews'], { exitCode: 1, stderr: 'HTTP 422: Unprocessable' }],
     [['gh', 'api', 'repos/o/r/pulls/42/files?per_page=100'], { stdout: JSON.stringify([{ filename: 'app/a.ts', patch: '@@ -1 +1 @@\n-a\n+b' }]) }],
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews?per_page=100'], { stdout: '[]' }],
     ...prRoutes(world),
   ]))
   mock.store(on)
@@ -356,7 +384,7 @@ test('review-post reports a review GitHub refuses outright, and swaps nothing', 
   await $.tool.call({ tool: TOOL, action: 'start', branch, ticket: 'ABC-1', prUrl: PR_URL })
   await $.tool.call({ tool: TOOL, action: 'profile', branch })
 
-  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'lgtm' })).deny).toMatch(/^pr-pipeline: review not posted: .*422/)
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'lgtm' , score: 3, confidence: 80 })).deny).toMatch(/^pr-pipeline: review not posted: .*422/)
   expect(ran(calls, 'gh', 'api', '-X', 'POST')).toHaveLength(1)
   expect(ran(calls, 'gh', 'pr', 'edit')).toHaveLength(0)
 })
@@ -369,6 +397,7 @@ const postWorld = async ($: Engine, on: Parameters<typeof boot>[0], review: Reco
   const posts: PostCall[] = []
   const puts: string[] = []
   const { calls } = boot(on, repoRoutes([
+    ...routes,
     [['gh', 'api', '-X', 'POST', 'repos/o/r/pulls/42/reviews'], (_argv, stdin) => {
       const payload = JSON.parse(stdin ?? '{}') as PostCall
       posts.push(payload)
@@ -379,30 +408,31 @@ const postWorld = async ($: Engine, on: Parameters<typeof boot>[0], review: Reco
       return { stdout: '{}' }
     }],
     [['gh', 'pr', 'edit'], { stdout: '' }],
-    ...routes,
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews?per_page=100'], { stdout: '[]' }],
     ...prRoutes(world),
   ]))
   mock.store(on)
-  fakeFs(on, { '/repo/.pr-pipeline.json': JSON.stringify(PROFILE), [`${DIR}/review.json`]: JSON.stringify(review) })
+  const files: Record<string, string> = { '/repo/.pr-pipeline.json': JSON.stringify(PROFILE), [`${DIR}/review.json`]: JSON.stringify(review) }
+  fakeFs(on, files)
   await $.session.start(START)
   const branch = 'feature/abc-1'
   await $.tool.call({ tool: TOOL, action: 'start', branch, ticket: 'ABC-1', prUrl: PR_URL })
   await $.tool.call({ tool: TOOL, action: 'profile', branch })
-  return { calls, posts, puts, branch }
+  return { calls, posts, puts, branch, world, files }
 }
 
 const POSTED = { stdout: JSON.stringify({ id: 77, html_url: `${PR_URL}#pullrequestreview-77` }) }
 
 test('review-post refuses an event outside COMMENT, APPROVE and REQUEST_CHANGES', async ($, on) => {
   const { calls, branch } = await postWorld($, on, { event: 'MERGE', body: 'x', comments: [] }, () => POSTED)
-  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'lgtm' })).deny)
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'lgtm' , score: 3, confidence: 80 })).deny)
     .toBe('pr-pipeline: review.json "event" must be COMMENT, APPROVE or REQUEST_CHANGES.')
   expect(ran(calls, 'gh', 'api', '-X', 'POST')).toHaveLength(0)
 })
 
 test('review-post refuses an event that contradicts the verdict', async ($, on) => {
   const { calls, branch } = await postWorld($, on, { event: 'APPROVE', body: 'x', comments: [] }, () => POSTED)
-  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'changes_requested' })).deny)
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch, verdict: 'changes_requested' , score: 3, confidence: 80 })).deny)
     .toBe('pr-pipeline: review.json "event" APPROVE contradicts verdict changes_requested.')
   expect(ran(calls, 'gh', 'api', '-X', 'POST')).toHaveLength(0)
 })
@@ -412,7 +442,7 @@ test('review-post downgrades an own-PR refusal to COMMENT and keeps every commen
   const world = await postWorld($, on, { event: 'REQUEST_CHANGES', body: 'x', comments }, payload => payload.event === 'COMMENT'
     ? POSTED
     : { exitCode: 1, stderr: 'gh: Can not request changes on your own pull request (HTTP 422)' })
-  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'changes_requested' })).result))
+  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'changes_requested' , score: 3, confidence: 80 })).result))
   expect(answer).toMatchObject({ event: 'COMMENT', downgraded: true, comments: 2, refused: [] })
   expect(world.posts.map(post => [post.event, post.comments.length])).toEqual([['REQUEST_CHANGES', 2], ['COMMENT', 2]])
   expect(ran(world.calls, 'gh', 'api', 'repos/o/r/pulls/42/files?per_page=100')).toHaveLength(0)
@@ -430,7 +460,7 @@ test('review-post links two findings on one line to two comments, and keeps $& i
       stdout: JSON.stringify([{ path: 'app/a.ts', line: 9, html_url: `${PR_URL}#discussion_r1` }, { path: 'app/a.ts', line: 9, html_url: `${PR_URL}#discussion_r2` }]),
     }],
   ])
-  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'changes_requested' })).result))
+  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'changes_requested' , score: 3, confidence: 80 })).result))
   expect(answer).toMatchObject({ event: 'COMMENT', linked: true })
   expect(answer.downgraded).toBeUndefined()
   expect(world.puts[0]).toContain(`| 1 | high | [First $& thing](${PR_URL}#discussion_r1) | \`app/a.ts:9\` |`)
@@ -444,27 +474,49 @@ test('review-post keeps a comment on a file GitHub shows without a patch when it
       stdout: JSON.stringify([{ filename: 'app/a.ts', patch: '@@ -1 +1 @@\n-a\n+b' }, { filename: 'big/data.bin' }]),
     }],
   ])
-  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm' })).result))
+  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm' , score: 3, confidence: 80 })).result))
   expect(answer).toMatchObject({ comments: 1, refused: ['app/a.ts:50'] })
   expect(world.posts[1]?.comments.map(comment => comment.path)).toEqual(['big/data.bin'])
 })
 
 test('review-post keeps a review that landed despite a failed POST instead of posting it twice', async ($, on) => {
   const head = 'a'.repeat(40)
-  const world = await postWorld($, on, { body: 'x', comments: [{ path: 'app/a.ts', line: 9, body: 'a' }] }, () => ({ exitCode: 1, stderr: 'gh timed out after 30 s' }), [
-    [['gh', 'api', 'repos/o/r/pulls/42/reviews?per_page=100'], {
-      stdout: JSON.stringify([
-        { id: 70, body: 'x', commit_id: 'c'.repeat(40), html_url: `${PR_URL}#pullrequestreview-70` },
-        { id: 77, body: 'x', commit_id: head, html_url: `${PR_URL}#pullrequestreview-77` },
-        { id: 71, body: 'x', commit_id: 'd'.repeat(40), html_url: `${PR_URL}#pullrequestreview-71` },
-      ]),
-    }],
+  const listed = [
+    { id: 70, body: 'x', commit_id: 'c'.repeat(40), html_url: `${PR_URL}#pullrequestreview-70` },
+    { id: 71, body: 'x', commit_id: 'd'.repeat(40), html_url: `${PR_URL}#pullrequestreview-71` },
+  ]
+  const world = await postWorld($, on, { body: 'x', comments: [{ path: 'app/a.ts', line: 9, body: 'a' }] }, () => {
+    listed.splice(1, 0, { id: 77, body: 'x', commit_id: head, html_url: `${PR_URL}#pullrequestreview-77` })
+    return { exitCode: 1, stderr: 'gh timed out after 30 s' }
+  }, [
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews?per_page=100'], () => ({ stdout: JSON.stringify(listed) })],
     [['gh', 'api', 'repos/o/r/pulls/42/reviews/77/comments?per_page=100'], { stdout: '[]' }],
   ], prView({ headRefOid: head }))
-  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm' })).result))
+  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm' , score: 3, confidence: 80 })).result))
   expect(answer).toMatchObject({ url: `${PR_URL}#pullrequestreview-77`, comments: 1, refused: [] })
   expect(world.posts).toHaveLength(1)
   expect(ran(world.calls, 'gh', 'api', 'repos/o/r/pulls/42/files?per_page=100')).toHaveLength(0)
+})
+
+test('review-post reuses an AI review already posted for the PR head, and refuses when the reviews cannot be listed or confidence is out of range', async ($, on) => {
+  const head = 'a'.repeat(40)
+  const listing: { answer: { exitCode?: number; stdout?: string; stderr?: string } } = { answer: { exitCode: 1, stderr: 'HTTP 502' } }
+  const world = await postWorld($, on, { body: '**AI review** · lgtm · 5/5 (retry)', comments: [] }, () => POSTED, [
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews?per_page=100'], () => listing.answer],
+  ], prView({ headRefOid: head }))
+  const call = (extra: Record<string, unknown> = {}) =>
+    $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 5, confidence: 90, ...extra })
+
+  expect((await call({ confidence: 150 })).deny).toBe('pr-pipeline: "confidence" must be a percentage from 0 to 100: 92, not 0.92.')
+  expect((await call()).deny)
+    .toBe('pr-pipeline: the AI reviews on this PR could not be listed, so the round cap cannot be checked: retry, or pass override.')
+  expect(world.posts).toHaveLength(0)
+
+  listing.answer = { stdout: JSON.stringify([{ id: 77, body: '**AI review** · lgtm · 5/5', commit_id: head, html_url: `${PR_URL}#pullrequestreview-77` }]) }
+  const answer = JSON.parse(String((await call()).result))
+  expect(answer).toMatchObject({ url: `${PR_URL}#pullrequestreview-77`, reused: true, round: 1, stage: 'review done', labels: { added: ['ai: lgtm'], removed: [] } })
+  expect(world.posts).toHaveLength(0)
+  expect((await stageOf($, world.branch, 'review')).status).toBe('done')
 })
 
 test('review-post links a comment GitHub lists without its line, and removes only a label the PR has', async ($, on) => {
@@ -475,8 +527,110 @@ test('review-post links a comment GitHub lists without its line, and removes onl
       stdout: JSON.stringify([{ path: 'app/a.ts', position: 3, original_position: 3, body: comment, html_url: `${PR_URL}#discussion_r5` }]),
     }],
   ])
-  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm' })).result))
+  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm' , score: 3, confidence: 80 })).result))
   expect(answer).toMatchObject({ linked: true, labels: { added: ['ai: lgtm'], removed: [] } })
   expect(world.puts[0]).toContain(`| 🟡 low | [Old answers still submit](${PR_URL}#discussion_r5) | \`app/a.ts:9\` | 75% |`)
   expect(ran(world.calls, 'gh', 'pr', 'edit')).toEqual([['gh', 'pr', 'edit', '42', '--repo', 'o/r', '--add-label', 'ai: lgtm']])
+})
+
+test('review-post refuses a fourth AI review unless overridden, and posts nothing', async ($, on) => {
+  const reviews = [1, 2, 3].map(id => ({ id, body: `**AI review** · round ${id}` }))
+  const world = await postWorld($, on, { body: 'x', comments: [] }, () => POSTED, [
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews?per_page=100'], { stdout: JSON.stringify(reviews) }],
+  ])
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 5, confidence: 90 })).deny)
+    .toBe('pr-pipeline: round cap reached: three AI reviews are already on this PR.')
+  expect(world.posts).toHaveLength(0)
+  expect((await stageOf($, world.branch, 'review')).status).toBe('pending')
+
+  const answer = JSON.parse(String((await $.tool.call({
+    tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 5, confidence: 90, override: true,
+  })).result))
+  expect(answer).toMatchObject({ round: 4, stage: 'review done' })
+  expect(world.posts).toHaveLength(1)
+})
+
+test('review-post closes the review stage and rebuilds the strip, flagging a label swap that failed', async ($, on) => {
+  const pr = { body: '<!-- pipeline-status -->\n⚪ Merge risk: pending · Review: pending · Acceptance: 0/4 · e2e: pending\n<!-- /pipeline-status -->' }
+  const world = await postWorld($, on, { body: 'x', comments: [] }, () => POSTED, [
+    [['gh', 'pr', 'edit'], { exitCode: 1, stderr: 'HTTP 403: Resource not accessible' }],
+    [['gh', 'api', 'repos/o/r/pulls/42'], () => ({ stdout: JSON.stringify({ ...prView(), body: pr.body }) })],
+    [['gh', 'api', '-X', 'PATCH', 'repos/o/r/pulls/42'], (_argv, stdin) => {
+      pr.body = String(JSON.parse(stdin ?? '{}').body)
+      return { stdout: '{}' }
+    }],
+  ])
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', confidence: 90 })).deny)
+    .toBe('pr-pipeline: "score" must be a whole number from 1 to 5.')
+
+  const answer = JSON.parse(String((await $.tool.call({
+    tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'changes_requested', score: 3, confidence: 85, held: 2, findings: { high: 1, low: 2 },
+  })).result))
+  expect(answer).toMatchObject({ round: 1, stage: 'review done', strip: 'updated', labels: { error: expect.stringMatching(/403/) } })
+  const stage = await stageOf($, world.branch, 'review')
+  expect(stage).toMatchObject({ status: 'done', summary: 'changes requested · 3/5 · 2 held', confidence: 85 })
+  expect(stage.flags).toEqual([expect.stringMatching(/^Review label not swapped: .*403/)])
+  expect(pr.body).toContain('· Review: changes requested 3/5 ·')
+})
+
+test('review-post refuses a review whose body or a line comment mentions a login, and posts nothing', async ($, on) => {
+  const world = await postWorld($, on, { body: 'Looks fine, `@ana` in code is fine', comments: [{ path: 'app/a.ts', line: 9, body: 'ask @bob' }] }, () => POSTED)
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 4, confidence: 80 })).deny)
+    .toBe('pr-pipeline: review.json comments[0] mentions @bob, which notifies that user: put it in backticks or drop the @.')
+  expect(world.posts).toHaveLength(0)
+})
+
+test('review-post ledgers the review, and a later thread counts as an outside finding unless the pipeline posted it', async ($, on) => {
+  const world = await postWorld($, on, { body: 'x', comments: [] }, () => POSTED)
+  world.world.threads = [prThread('T0', 'opened before the review')]
+  await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 4, confidence: 80, findings: { low: 1 } })
+  expect(ledgerOf(world.files, DIR).filter(line => line.event === 'review'))
+    .toEqual([expect.objectContaining({ round: 1, verdict: 'lgtm', score: 4, confidence: 80, held: 0, findings: { low: 1 } })])
+
+  world.world.threads = [
+    prThread('T0', 'opened before the review'),
+    prThread('T1', '🟡 **[low] Old answers still submit**\n\nDetails'),
+    prThread('T2', 'This breaks the import', { path: 'app/b.ts' }),
+  ]
+  await $.tool.call({ tool: TOOL, action: 'pr', branch: world.branch, fresh: true })
+  await $.tool.call({ tool: TOOL, action: 'pr', branch: world.branch, fresh: true })
+  expect(ledgerOf(world.files, DIR).filter(line => line.event === 'outside-finding'))
+    .toEqual([expect.objectContaining({ threadId: 'T2', author: 'ana', path: 'app/b.ts', afterReviewRound: 1 })])
+  const summary = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'ledger', branch: world.branch })).result))
+  expect(summary.outsideFindings).toEqual({ count: 1, afterLgtm: 1 })
+  expect(summary.reviews).toEqual([{ round: 1, verdict: 'lgtm', score: 4 }])
+})
+
+test('ready takes the verdict review-post wrote, and refuses a review of an older head or a PR head it cannot fetch', async ($, on) => {
+  const fetching = { isFailing: false }
+  const world = await postWorld($, on, { event: 'APPROVE', body: 'x', comments: [] }, () => POSTED, [
+    [['gh', 'pr', 'view', '42'], () => (fetching.isFailing ? { exitCode: 1, stderr: 'HTTP 502' } : { stdout: JSON.stringify(world.world.view) })],
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews/77/comments?per_page=100'], { stdout: '[]' }],
+  ], prView({ headRefOid: HEAD }))
+  await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 5, confidence: 90 })
+  await $.tool.call({ tool: TOOL, action: 'batch', branch: world.branch, calls: [
+    { action: 'stage', stage: 'acceptance', criterion: 'It works', met: 'yes' },
+    { action: 'stage', stage: 'acceptance', status: 'done' },
+    { action: 'stage', stage: 'verify', status: 'skipped' },
+    { action: 'stage', stage: 'risk', risk: 'low' },
+  ] })
+  const ready = () => $.tool.call({ tool: TOOL, action: 'labels', branch: world.branch, state: 'ready' })
+
+  expect((await ready()).deny).toBeUndefined()
+  world.world.view = prView({ headRefOid: 'e'.repeat(40) })
+  expect((await ready()).deny).toBe('pr-pipeline: "ready" refused: the AI review is of aaaaaaa, the PR head is eeeeeee: run the delta review first.')
+  fetching.isFailing = true
+  expect((await ready()).deny).toMatch(/^pr-pipeline: "ready" refused: the PR head is unknown \(.*HTTP 502.*\)\.$/)
+})
+
+test('review-post seeds its own threads whatever their text, and a later thread records the review round', async ($, on) => {
+  const world = await postWorld($, on, { body: 'x', comments: [] }, () => POSTED, [
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews?per_page=100'], { stdout: JSON.stringify([{ id: 60, body: '**AI review** · changes requested', commit_id: 'c'.repeat(40) }]) }],
+  ])
+  world.world.threads = [prThread('T5', 'plain words the reviewer posted')]
+  await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 4, confidence: 80 })
+  world.world.threads = [prThread('T5', 'plain words the reviewer posted'), prThread('T6', 'This breaks the import')]
+  await $.tool.call({ tool: TOOL, action: 'pr', branch: world.branch, fresh: true })
+  expect(ledgerOf(world.files, DIR).filter(line => line.event === 'outside-finding'))
+    .toEqual([expect.objectContaining({ threadId: 'T6', afterReviewRound: 2 })])
 })

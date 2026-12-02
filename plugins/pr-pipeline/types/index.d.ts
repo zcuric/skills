@@ -165,8 +165,18 @@ export type PipelineRun = {
   mergeMethod?: MergeMethod
   /** The repo profile's label map, set by the profile action; review-post swaps the AI labels from it */
   labels?: ProfileLabels
-  /** The guarded files the branch already changed at the run's first profile call: a person's, never reverted by the run */
+  /** The guarded files the branch already changed at a profile call before implement started; unset means none */
   guardedAtStart?: string[]
+  /** Guarded paths a person allowed through guard-allow; "*" allows an unknown guard */
+  guardAllowed?: string[]
+  /** Fix pushes recorded through ci-fix, by normalised check name */
+  ciFixes?: Record<string, number>
+  /** Review thread ids the ledger already counted, seeded at review-post; capped */
+  ledgerThreads?: string[]
+  /** The verdict of the last AI review review-post closed; the ready gate reads it */
+  reviewVerdict?: ReviewVerdict
+  /** The round of the last AI review review-post closed */
+  reviewRound?: number
   /** Set when the PR was first seen MERGED; the run closes itself five minutes later */
   mergedAt?: number
   /** Closed runs leave the pane's run lists; status still returns them */
@@ -234,6 +244,8 @@ declare module 'claude-code' {
       showOtherRuns: boolean
       /** Set when the person opened the pane with a bare /pipeline; the pane then stays open with no run */
       openedByPerson: boolean
+      /** Whether this session's gh takes `--attach` on comments; null before the first probe */
+      ghAttach: boolean | null
     }
   }
 }
@@ -243,11 +255,17 @@ export type Detail = 'summary' | 'threads' | 'full' | 'guard'
 
 export type PipelineAction =
   | 'start' | 'stage' | 'link' | 'unlink' | 'status' | 'pr' | 'pr-reply' | 'pr-resolve' | 'settings' | 'profile' | 'close'
-  | 'batch' | 'strip' | 'review-prepare' | 'review-post'
+  | 'batch' | 'strip' | 'review-prepare' | 'review-post' | 'guard-allow' | 'ci-fix'
+  | 'pr-create' | 'labels' | 'comment' | 'sync' | 'ledger'
+
+/** The state label a `labels` call sets */
+export type LabelState = 'review' | 'verified' | 'ready' | 'needsWork'
 
 export type CriterionInput = { criterion: string; met: Met; evidence?: string }
 
 export type ReviewVerdict = 'lgtm' | 'changes_requested'
+
+export type FindingCounts = { high?: number; medium?: number; low?: number }
 
 export type ProfileLabels = {
   typeBug: string | null
@@ -340,6 +358,34 @@ export type PipelineToolInput = {
   since?: string
   /** review-post */
   verdict?: ReviewVerdict
+  /** review-post: the review's score, 1 to 5 */
+  score?: number
+  /** review-post: findings held back from the review */
+  held?: number
+  /** review-post: posted findings by severity */
+  findings?: FindingCounts
+  /** review-post: post past the three-review round cap, or when the reviews cannot be listed */
+  override?: boolean
+  /** guard-allow: guarded paths to let through the push guard; "*" allows an unknown guard */
+  paths?: string[]
+  /** guard-allow: why the change is allowed */
+  reason?: string
+  /** ci-fix: the failing check a fix push is for; counted trimmed and case-insensitively */
+  check?: string
+  /** pr-create: picks the type label */
+  type?: 'bug' | 'feature'
+  /** pr-create: the body file inside the criteria dir; defaults to pr-body.md */
+  bodyFile?: string
+  /** pr-create: open the PR as a draft */
+  draft?: boolean
+  /** labels: the state label to set */
+  state?: LabelState
+  /** comment: where the comment goes */
+  target?: 'pr' | 'issue'
+  /** comment: the body file inside the criteria dir */
+  file?: string
+  /** comment: files inside the criteria dir to attach */
+  attach?: string[]
 }
 
 declare module 'claude-code' {

@@ -6,13 +6,14 @@ import { branchPatternOf, isGuardedPath, matchLabels, pathSafeTicket } from '../
 const REPO_VIEW = { nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' }, squashMergeAllowed: false, rebaseMergeAllowed: true, mergeCommitAllowed: true }
 const LABELS = [':bug: Bug', 'enhancement', 'Code Review', 'Ready to merge', 'ai: lgtm', 'wontfix'].map(name => ({ name }))
 const HEADS = ['feat/abc-1-a', 'feat/abc-2-b', 'feat/abc-3-c', 'fix/abc-4-d'].map(headRefName => ({ headRefName }))
-/** `changed` is read at call time, so a test can change the branch between profile calls. */
-const baseRoutes = (changed: readonly string[], shown: Record<string, string> = {}, base = 'main') => [
+/** `changed` and `untracked` are read at call time, so a test can change the branch between profile calls. */
+const baseRoutes = (changed: readonly string[], shown: Record<string, string> = {}, base = 'main', untracked: readonly string[] = []) => [
   [['gh', 'repo', 'view'], { stdout: JSON.stringify(REPO_VIEW) }],
   [['git', 'fetch', '--quiet', 'origin', base], {}],
   [['git', 'rev-parse', '--verify', '--quiet', `origin/${base}`], { stdout: 'b'.repeat(40) }],
   [['git', 'merge-base', `origin/${base}`, 'HEAD'], { stdout: `${'f'.repeat(40)}\n` }],
   [['git', 'diff', '--name-only', '--no-renames', 'f'.repeat(40)], () => ({ stdout: changed.join('\n') })],
+  [['git', 'ls-files', '--others', '--exclude-standard'], () => ({ stdout: untracked.join('\n') })],
   [['git', 'show'], (argv: readonly string[]) => {
     const text = shown[String(argv[2]).replace(`origin/${base}:`, '')]
     return text === undefined ? { exitCode: 128, stderr: `fatal: path not in origin/${base}` } : { stdout: text }
@@ -53,6 +54,8 @@ test('profile reads .pr-pipeline.json, fills every default and creates the crite
       mergeMethod: 'merge',
     },
     criteriaDir: '/home/dev/.claude/pipeline/o-r/ABC-123',
+    guard: 'unknown',
+    guardReason: 'the base branch is unknown',
   })
   expect(ran(calls, 'mkdir')).toEqual([['mkdir', '-p', '/home/dev/.claude/pipeline/o-r/ABC-123']])
   expect(ran(calls, 'gh').filter(argv => !isPrLookup(argv)).map(argv => argv.slice(0, 3))).toEqual([['gh', 'repo', 'view']])
@@ -311,7 +314,7 @@ test('profile detail guard answers only the guard fields and still stores what t
   await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/guard', ticket: 'ABC-16' })
 
   const first = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/guard', detail: 'guard' })).result))
-  expect(first).toEqual({ base: 'main', baseRef: 'origin/main', changedGuarded: ['.github/workflows/ci.yml'], newGuarded: [] })
+  expect(first).toEqual({ guard: 'known', base: 'main', baseRef: 'origin/main', changedGuarded: ['.github/workflows/ci.yml'], newGuarded: [] })
   const run = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: 'feature/guard' })).result))
   expect(run.guardedAtStart).toEqual(['.github/workflows/ci.yml'])
   expect(run.criteriaDir).toBe('/home/dev/.claude/pipeline/o-r/ABC-16')
@@ -335,4 +338,79 @@ test('design and product default to null and are read from a profile file', asyn
   files['/repo/.pr-pipeline.json'] = JSON.stringify({ design: 'design-pass', product: 'product-brief' })
   const given = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/def' })).result))
   expect(given.profile).toMatchObject({ design: 'design-pass', product: 'product-brief' })
+})
+
+test('a base that cannot be fetched is read from the local branch, marked stale and flagged once; untracked files count', async ($, on) => {
+  boot(on, [
+    [['git', 'fetch'], { exitCode: 1, stderr: 'fatal: unable to access' }],
+    [['git', 'rev-parse', '--verify', '--quiet', 'origin/main'], { exitCode: 1 }],
+    [['git', 'rev-parse', '--verify', '--quiet', 'refs/heads/main'], { stdout: 'c'.repeat(40) }],
+    [['git', 'merge-base', 'main', 'HEAD'], { stdout: `${'f'.repeat(40)}\n` }],
+    ...baseRoutes(['app/Order.php'], {}, 'main', ['.claude/settings.json']),
+  ])
+  mock.store(on)
+  fakeFs(on, {})
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/offline', ticket: 'ABC-18' })
+
+  const guard = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/offline', detail: 'guard' })).result))
+  expect(guard).toEqual({ guard: 'known', baseStale: true, base: 'main', baseRef: 'main', changedGuarded: ['.claude/settings.json'], newGuarded: [] })
+  await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/offline' })
+  const run = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: 'feature/offline', detail: 'full' })).result))
+  expect(run.stages.flatMap((stage: { flags: string[] }) => stage.flags)).toEqual(['Base not fetched; rule files read from the branch'])
+  expect(run.stages[0].flags).toHaveLength(1)
+})
+
+test('a base neither fetched nor held locally leaves the guard unknown, never empty', async ($, on) => {
+  boot(on, [[['git', 'fetch'], { exitCode: 1 }], [['git', 'rev-parse', '--verify', '--quiet', 'origin/main'], { exitCode: 1 }], ...baseRoutes([])])
+  mock.store(on)
+  fakeFs(on, {})
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/nobase', ticket: 'ABC-19' })
+
+  const guard = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/nobase', detail: 'guard' })).result))
+  expect(guard).toEqual({ guard: 'unknown', guardReason: 'neither origin/main nor main resolves', base: 'main' })
+})
+
+test('an unfetchable base prefers the origin ref already there, and an unlistable untracked set leaves the guard unknown, flagged once', async ($, on) => {
+  const untracked = { answer: { stdout: '' } as { stdout?: string; exitCode?: number; stderr?: string } }
+  boot(on, [
+    [['git', 'fetch'], { exitCode: 1, stderr: 'fatal: unable to access' }],
+    [['git', 'ls-files', '--others', '--exclude-standard'], () => untracked.answer],
+    ...baseRoutes(['app/Order.php']),
+  ])
+  mock.store(on)
+  fakeFs(on, {})
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stale', ticket: 'ABC-20' })
+
+  const stale = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/stale', detail: 'guard' })).result))
+  expect(stale).toMatchObject({ guard: 'known', baseStale: true, baseRef: 'origin/main' })
+
+  untracked.answer = { exitCode: 1, stderr: 'fatal: index locked' }
+  const unknown = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/stale', detail: 'guard' })).result))
+  expect(unknown).toEqual({ guard: 'unknown', guardReason: expect.stringMatching(/^the untracked files could not be listed: .*index locked/), base: 'main' })
+  await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/stale' })
+  const run = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: 'feature/stale', detail: 'full' })).result))
+  expect(run.stages.flatMap((stage: { flags: string[] }) => stage.flags).filter((flag: string) => flag.startsWith('Guarded paths not checked: ')))
+    .toEqual([expect.stringMatching(/index locked/)])
+})
+
+test('a profile read without the base keeps the built-in criteria dir, and a dir at / or home or above it is refused', async ($, on) => {
+  const known = { isOn: false }
+  const { calls } = boot(on, [[['gh', 'repo', 'view'], () => (known.isOn ? { stdout: JSON.stringify(REPO_VIEW) } : { exitCode: 1, stderr: 'offline' })], ...baseRoutes(['app/Order.php'])])
+  mock.store(on)
+  const files: Record<string, string> = { '/repo/.pr-pipeline.json': JSON.stringify({ criteriaDir: '/tmp/elsewhere/{ticket}' }) }
+  fakeFs(on, files)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/dir', ticket: 'ABC-21' })
+  const profile = async () => $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/dir' })
+
+  expect(JSON.parse(String((await profile()).result))).toMatchObject({ guard: 'unknown', criteriaDir: '/home/dev/.claude/pipeline/o-r/ABC-21' })
+  known.isOn = true
+  for (const [criteriaDir, shown] of [['~', '/home/dev'], ['/', '/'], ['~/..', '/home']]) {
+    files['/repo/.pr-pipeline.json'] = JSON.stringify({ criteriaDir })
+    expect((await profile()).deny).toBe(`pr-pipeline: criteriaDir ${shown} is / or home or above it; the run writes and reads files there, so name a narrower dir.`)
+  }
+  expect(ran(calls, 'mkdir')).toEqual([['mkdir', '-p', '/home/dev/.claude/pipeline/o-r/ABC-21']])
 })

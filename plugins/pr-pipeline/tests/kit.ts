@@ -52,7 +52,7 @@ export type Booted = {
   tools: Array<{ name: string; isDeferred?: boolean }>
 }
 
-export function boot(on: On, routes: readonly Route[] = [], options: { now?: number; cwd?: string; configDeny?: string; configPrefix?: string | null; sessionId?: string } = {}): Booted {
+export function boot(on: On, routes: readonly Route[] = [], options: { now?: number; cwd?: string; cwdDeny?: () => string | null; configDeny?: string; configPrefix?: string | null; sessionId?: string } = {}): Booted {
   const clock = mock.clock(on, { now: options.now ?? 1_000_000 })
   mock.env(on, { PATH: '/usr/bin', HOME: '/home/dev' })
   const prompts: string[] = []
@@ -63,7 +63,10 @@ export function boot(on: On, routes: readonly Route[] = [], options: { now?: num
   const closed: string[] = []
   const tools: Array<{ name: string; isDeferred?: boolean }> = []
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: options.cwd ?? '/repo' }))
+  on('session.cwd', () => {
+    const refusal = options.cwdDeny?.() ?? null
+    return refusal === null ? { value: options.cwd ?? '/repo' } : { deny: refusal }
+  })
   on('session.id', () => ({ value: options.sessionId ?? 'session-1' }))
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   on('tool.register', (_$, e) => {
@@ -198,3 +201,17 @@ export function fakeFs(on: On, files: Record<string, string>): { writes: Array<{
   })
   return { writes }
 }
+
+/** Answers every Bash call that gets past the plugin's hook with `answer`, and records the commands. */
+export function fakeBash(on: On, answer: (command: string) => Record<string, unknown> = () => ({ result: { stdout: '', stderr: '', interrupted: false } })): string[] {
+  const commands: string[] = []
+  on('tool.call', { tool: 'Bash' }, (_$, e) => {
+    commands.push(e.command)
+    return answer(e.command) as never
+  })
+  return commands
+}
+
+/** The parsed lines of the ledger in `dir`, from a `fakeFs` file map. */
+export const ledgerOf = (files: Record<string, string>, dir: string): Array<Record<string, unknown>> =>
+  (files[`${dir}/ledger.jsonl`] ?? '').split('\n').filter(line => line !== '').map(line => JSON.parse(line) as Record<string, unknown>)

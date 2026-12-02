@@ -49,20 +49,20 @@ At the start it asks you one question, at most, covering only what it cannot dec
 | --- | --- | --- |
 | 1 | Enhance | Reads the ticket, writes the acceptance criteria and a spec, posts the spec on the ticket, classifies the task and picks models; asks you to confirm the spec when the work is risky or the criteria had to be derived. A feature-sized ticket that does not say what to build, or has no design to follow, is explored first (see [Tickets that are not defined yet](#tickets-that-are-not-defined-yet)) |
 | 2 | Implement | Branches, reproduces a bug with a failing test first, implements, lints, tests, commits |
-| 3 | Create PR | Opens the PR with a skimmable body (link line, status strip, summary, one diagram, test plan) and labels |
-| 4 | AI review | Posts one review: the verdict, a 1–5 score and the reviewer's confidence on top, a short conclusion, a findings table sorted by severity, and a line comment per confirmed defect; several reviewer passes run at once and are merged, a rules lane holds the diff against the repo's written rules, a security lane reviews the security surface beside them (see [Security review](#security-review)), and a separate checker confirms every finding in the code before it is posted; swaps the AI label. Starts together with stage 6 |
+| 3 | Create PR | Opens the PR through the tool with a skimmable body (link line, status strip, summary, one diagram, test plan), the type label and the review label |
+| 4 | AI review | Posts one review: the verdict, a 1–5 score and the reviewer's confidence on top, a short conclusion, a findings table sorted by severity, and a line comment per confirmed defect; one reviewer walks the whole change, a rules lane holds the diff against the repo's written rules, a security lane reviews the security surface beside them (see [Security review](#security-review)), and a separate checker confirms every finding in the code before it is posted; swaps the AI label and closes the stage in the same call. Starts together with stage 6 |
 | 5 | Address | Fixes findings, replies in each thread with the commit, resolves it; a finding it turns down is resolved with the reason and flagged |
 | 6 | E2E verify | A quick check first (see below); then drives the real app in the background while stage 4 reviews: the repo's e2e skill, else a browser smoke from `.claude/launch.json`, else skipped with the reason. Defects it finds are fixed and driven again after stage 5 |
 | 7 | Acceptance | First a delta review of any commits since the AI review (changes requested there stops the run); then a separate read-only agent checks every criterion against the evidence (test, screenshot, log line) and its verdicts are recorded as they stand; a gap loops back to stage 2 once |
 | 8 | Merge risk | Verdicts on alignment, impact, verification, rollback cost, error detection, and an overall low / medium / high. Runs beside stage 7's check |
-| 9 | Final proof | One evidence-only PR comment, a summary on the ticket, and the decision on who reviews |
+| 9 | Final proof | One evidence-only PR comment, a summary on the ticket, and the human-look decision; the ready-to-merge label goes on only when no human look is needed |
 
 Four things keep a run honest and quick:
 
 - **The spec is confirmed before code on work that can go badly wrong.** Sensitive, architecture and business-logic tickets, and mid-size ones whose criteria had to be derived, stop once at stage 1 with `Spec: Build it / Stop here`. Small fixes, style and copy never stop. A run nobody could ask goes on, flags it, and the proof asks for a human look.
 - **Review and e2e run side by side.** Both read the same commit and the first e2e pass changes nothing, so the review does not wait for the slowest stage. Review findings are fixed first; then the e2e run, with the stack still up, fixes what it found and drives those screens again.
 - **The builder does not grade its own work.** At stage 7 a fresh agent that saw none of the build reads each criterion literally, opens the test or screenshot offered as proof, and answers yes, partial or no. The pipeline may point it at evidence it missed; it cannot raise a verdict.
-- **The conductor carries answers, not code.** The session that drives the run never reads the diff: the tool gathers the review context into one file, fresh agents read the code, and the tool posts the review, swaps the label and keeps the PR's status strip current. A long run re-reads its own conversation on every step, so what stays out of it is what keeps the run cheap.
+- **The conductor carries answers, not code.** The session that drives the run never reads the diff: the tool gathers the review context into one file, fresh agents read the code, and the tool opens the PR, posts the review and comments, swaps labels and keeps the PR's status strip current. A long run re-reads its own conversation on every step, so what stays out of it is what keeps the run cheap.
 
 ### When e2e is skipped
 
@@ -87,7 +87,7 @@ The result is posted on the ticket as "Pipeline definition notes" and you get on
 
 **Save the profile once per repo.** The first run discovers the lint and test commands, the labels and the rule files, and offers to save `.pr-pipeline.json`. Commit it, then add what discovery cannot know: the `e2e` skill, `siblings`, `e2ePolicy`.
 
-**Tell the reviewer what matters in your code.** Put a `REVIEW.md` at the repo root or in a directory, written by the people who own that code: what a reviewer must always check there, what to skip, what a failure looks like. The reviewer reads every `REVIEW.md` above a changed file, and it wins over the reviewer's defaults. Rule files, `REVIEW.md`, the threat model and the profile are given to the pipeline and its reviewer as they are on the base branch, not as the PR has them; the pipeline never commits them unless the ticket asks for that change, never reverts one a person committed, and a PR that changes one always gets a human look. That flag is the guard: an agent's harness may still load the checkout's own `CLAUDE.md` or `AGENTS.md`.
+**Tell the reviewer what matters in your code.** Put a `REVIEW.md` at the repo root or in a directory, written by the people who own that code: what a reviewer must always check there, what to skip, what a failure looks like. The reviewer reads every `REVIEW.md` above a changed file, and it wins over the reviewer's defaults. Rule files, `REVIEW.md`, the threat model and the profile are given to the pipeline and its reviewer as they are on the base branch, not as the PR has them; the pipeline never commits them unless the ticket asks for that change, never reverts one a person committed, and a PR that changes one always gets a human look. The review agents load no `CLAUDE.md` of their own, and the tool refuses a push that carries a guarded change the ticket did not ask for.
 
 ```markdown
 # Review notes: billing/
@@ -101,7 +101,7 @@ The result is posted on the ticket as "Pipeline definition notes" and you get on
 
 **Review risky work with a second model family.** With Codex, OpenCode or another agent CLI installed, make it the reviewer. A reviewer that did not write the code and does not share the implementer's blind spots finds more.
 
-**Know where it stops.** A failing check gets one rerun when the failure is outside the diff, and at most three fix pushes; then the pipeline lists what it tried and leaves the check red. A person's review thread is fixed when the fix is small and in scope, and never resolved by the pipeline; a redesign, a scope change, an unresolved security issue or a disagreement stays open for a person.
+**Know where it stops.** A failing check gets one rerun when the failure is outside the diff, and at most three fix pushes, counted by the tool; then the pipeline lists what it tried and leaves the check red. A person's review thread is fixed when the fix is small and in scope, and never resolved by the pipeline; a redesign, a scope change, an unresolved security issue or a disagreement stays open for a person.
 
 **Read the flags before you approve.** Each ⚠ on a stage row is something the pipeline decided alone or could not do: a derived criterion, a finding it turned down, a lane it could not drive, a fallback. Together with the first line of the proof comment, they are what to read.
 
@@ -114,13 +114,13 @@ The result is posted on the ticket as "Pipeline definition notes" and you get on
 What stage 4 does to keep its comments few and worth reading:
 
 - It reviews the diff against the repo, not on its own. It opens the callers and callees of what changed, and holds the change against the ticket's criteria and the claims in the PR description. For a bug fix it checks that the cause is gone, not only the symptom.
-- It reviews in passes. One reviewer run finds part of what is there and a second finds a different part, so small changes get one pass, quick fixes two focused ones, and features and anything riskier two focused passes beside a whole one at high effort, all at once and merged by root cause. The reviewer works through eight named questions (what stops half-way, what runs twice, old data and the way back, state that outlives the request, inputs at the edges, a check that says yes, a control a person operates, the tests) and reports what it checked, not only what it found.
+- One reviewer walks the whole change, at high effort for features and anything riskier. Focused passes beside it were dropped: replayed on held-back PRs they added no defect the whole pass missed. The reviewer works through eight named questions (what stops half-way, what runs twice, old data and the way back, state that outlives the request, inputs at the edges, a check that says yes, a control a person operates, the tests) and reports what it checked, not only what it found.
 - The repo's written rules get their own lane. A cheap read-only agent holds every added line against the rule files as they are at the base, quotes the rule it says is broken, and leaves bugs to the reviewers. A rule that guards behaviour can become a thread; a convention is fixed quietly at stage 5.
 - Every finding is checked against the code before it is posted, by a separate checker that did not write it, for every class. A finding it confirms is posted; one it cannot settle is held for stage 5 without a thread; one is dropped only when the checker quotes the line that refutes it. The verdict and the score are computed from what survived.
 - Only defects are posted: wrong behaviour, data exposure or loss, a broken contract, a test that cannot fail. Each is one line comment that opens with the consequence. Style, naming and "consider" are never posted.
 - A defect that repeats is one thread with an `Also at` line, so the whole class is fixed in one round. A defect the PR did not write is marked `pre-existing` and never moves the verdict or the score.
 - The review body reads at a glance: `**AI review: changes requested** · 🔴 **2/5** significant bugs · confidence 🟢 **86%**`, a one- or two-sentence conclusion, then one table row per line comment (severity, linked title, `path:line`, confidence). The score is computed from what survived verification, not taken from the reviewer. A clean review says what it checked instead of the table. Each line comment opens with its severity and confidence: `🔴 **[high · 92%] …**`.
-- Later rounds review only the commits since the last review and do not repeat what was already posted. The third review of a PR is the last: the run stops and asks for a person, because further rounds mostly turn up older bugs in the same code.
+- Later rounds review only the commits since the last review and do not repeat what was already posted. The third review of a PR is the last: the tool refuses a fourth and the run asks for a person, because further rounds mostly turn up older bugs in the same code.
 - Every thread ends fixed, or resolved with a one-sentence reason. None is left open for you to chase.
 - It never approves. The verdict is a comment and a label; people approve.
 
@@ -145,7 +145,7 @@ Stage 1 sorts the task into a class, and the class decides which model does each
 | copy | cheap | haiku throughout, e2e usually skipped |
 | style | cheap | sonnet low, e2e with screenshots |
 | quick-fix | cheap | sonnet low to implement, sonnet medium to review |
-| feature | mid | opus low to implement, review and verify |
+| feature | mid | opus low to implement and verify, opus high to review |
 | query-perf | mid | opus, high-effort review, e2e with a measurement |
 | business-logic | high | opus high |
 | architecture | high | opus high |
@@ -157,7 +157,7 @@ The pipeline's own instructions and tool answers are kept small, since every tur
 
 ## Nobody gets pinged
 
-The pipeline never requests reviewers, assigns the PR, or @-mentions anyone, on the PR or on the ticket. The proof comment opens with one plain line instead: what a human must look at and why when the merge risk is medium or high, the confidence is under 80% or the AI review asked for changes, otherwise `Nothing needs a human look.` Who to ask is your call.
+The pipeline never requests reviewers, assigns the PR, or @-mentions anyone, on the PR or on the ticket. The tool refuses an `@login` or `@org/team` in anything it posts. The proof comment opens with one plain line instead: what a human must look at and why when the merge risk is not low, a criterion is not fully met or the AI review asked for changes, otherwise `Nothing needs a human look.` Who to ask is your call.
 
 ## Nothing to open on GitHub
 
@@ -215,6 +215,28 @@ All in `/config` under `pr-pipeline`. `⚙ Settings` at the top of the pane open
 | `tracker` | `auto` | Force a tracker: `jira`, `github`, `linear`, `text` |
 | `merge_method` | `squash` | What the Merge button does: `squash`, `merge`, `rebase` |
 
+## The pipeline tool
+
+The skills record and act through one tool, `mcp__pr-pipeline__pipeline`. Besides recording (`start`, `stage`, `link`, `status`, `batch`, `close`) and reading (`profile`, `settings`, `pr`), these actions do the PR work, so the conductor does not run `gh` by hand:
+
+| Action | What it does |
+| --- | --- |
+| `pr-create` | Opens the PR against the run's base from `<criteriaDir>/pr-body.md` and adds the type and review labels; never requests reviewers |
+| `review-prepare`, `review-post` | Gather the review context into one file; post the review, swap the AI label and close the review stage. A fourth AI review on a PR is refused; a retried post reuses the review already on the head (`reused`), and `downgraded` marks an event that fell back to a comment |
+| `labels` | Swaps the state label (`review`, `verified`, `ready`, `needsWork`). `ready` is refused unless the risk is low, every criterion is met (and one is recorded), the review is `lgtm` and of the current PR head, and e2e is done or skipped. A `null` profile label answers `skipped`, not an error |
+| `comment` | Posts a file under `<criteriaDir>` as a PR or GitHub-issue comment, with attachments, and links it |
+| `pr-reply`, `pr-resolve` | Answer and resolve review threads |
+| `sync` | Merges the base into the branch (never a rebase); the push stays a plain `git push` |
+| `ci-fix` | Counts fix pushes per failing check and refuses a fourth |
+| `guard-allow` | Allows a guarded path the ticket asks for. Without it, a `git push` from a branch with an open run is refused while it carries a new guarded change |
+| `ledger` | Summarises the run ledger (below) |
+
+Every PR body, comment, review and reply is refused when it holds an `@login` or `@org/team` outside backticks; write `@scope/package` in backticks.
+
+### Run ledger
+
+Each run appends one JSON line per event to `<criteriaDir>/ledger.jsonl`: stage status changes with attempt, model and duration, reviews with verdict and score, pushes, CI fix pushes, guard allowances, base syncs, finished subagents with their token use and `estimatedCostUsd` where the host exposes it, and review threads a person opened after an AI review (what the review missed). `{ action: "ledger" }` answers the totals, counting distinct agents beside their turns; the file is for comparing runs.
+
 ## Repo profile
 
 Each repo can describe its conventions in `.pr-pipeline.json` at the root (or `.claude/pr-pipeline.json`). Every field is optional. Stage 1 resolves the profile through the pane tool's `profile` action: it reads the file, or discovers the conventions when there is none, fills every default and creates the criteria directory. After discovery the start question offers once to save the result as `.pr-pipeline.json`; the saved file is left untracked for you to commit, or not. Schema: [`profiles/pr-pipeline.schema.json`](profiles/pr-pipeline.schema.json). A full example: [`profiles/example.json`](profiles/example.json).
@@ -248,7 +270,7 @@ Discovery (the `profile` action, when there is no file) reads `gh repo view`, `g
 | --- | --- |
 | `hooks/` | The pane, the `mcp__pr-pipeline__pipeline` tool (run record, review context and posting, the PR status strip), PR polling, Merge and the other pane buttons |
 | `skills/run/` | The conductor that drives the nine stages. `SKILL.md` holds what every stage needs; `stage-1.md`, `stage-5.md`, `stage-6.md`, `stage-7.md`, `stage-9.md`, `definition.md` (the definition gate) and `ci.md` (failing checks) are read only when their moment comes. Also the spec format, the acceptance-check prompt, tracker adapters, open-PR start, PR body template and the guide for other harnesses |
-| `skills/review/` | The AI review, its passes and backends, the verifier prompt, the rules lane (`rules.md` and its prompt) and the security lane's procedure (`security.md`) |
+| `skills/review/` | The AI review and its backends, the verifier prompt, the rules lane (`rules.md` and its prompt) and the security lane's procedure (`security.md`) |
 | `skills/risk/` | The merge-risk verdict |
 | `agents/reviewer.md` | The read-only reviewer the review skill dispatches |
 | `agents/security.md` | The read-only security reviewer the review skill dispatches beside the main reviewer; also the security prompt for other backends |

@@ -10,10 +10,10 @@ The profile's `tracker`, when not `auto`, wins over all of these. The profile co
 
 ## Adapters
 
-| Tracker | Fetch | Comment (spec at stage 1, proof at stage 9) | Key | Title prefix | Link line | Branch key |
+| Tracker | Fetch | Comment (spec at stage 1, proof at stage 9; the file under `<criteriaDir>`) | Key | Title prefix | Link line | Branch key |
 | --- | --- | --- | --- | --- | --- | --- |
 | jira | Atlassian MCP `getJiraIssue`; the browse URL comes from the issue's own host (`https://<site>/browse/<KEY>`), never a fixed site | `addCommentToJiraIssue` | `[A-Z][A-Z0-9]+-\d+` | `[KEY]` | `[KEY](url)` | key lowercased |
-| github | `gh issue view <n> --json title,body,comments,labels,url` (`--repo owner/name` when the issue lives elsewhere) | `gh issue comment <n> --body-file <file>` | `#n`, `owner/repo#n`, or an `/issues/n` URL | none | `Closes #n` (`Closes owner/repo#n` across repos) | `issue-n` |
+| github | `gh issue view <n> --json title,body,comments,labels,url` (`--repo owner/name` when the issue lives elsewhere) | `{ action: "comment", target: "issue", file, label }`, which links it on the current stage | `#n`, `owner/repo#n`, or an `/issues/n` URL | none | `Closes #n` (`Closes owner/repo#n` across repos) | `issue-n` |
 | linear | Linear MCP `get_issue` when present, else `linear issue view <KEY> --json`; neither → stage 1 fails with the reason | `create_comment`, else `linear issue comment add` | `[A-Z][A-Z0-9]+-\d+` | `[KEY]` | `[KEY](url)` | key lowercased |
 | text | the pasted text is the ticket; the title is its first line | none; the spec lives in `<criteriaDir>/spec.md` | ticket `text:<slug>` | none | none | none (the branch is `{type}/{slug}`) |
 

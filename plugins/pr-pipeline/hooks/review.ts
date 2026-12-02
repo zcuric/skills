@@ -83,6 +83,9 @@ export const reviewFileCandidates = (files: readonly string[]): string[] => {
   return [...dirs].map(dir => (dir === '' ? 'REVIEW.md' : `${dir}/REVIEW.md`))
 }
 
+/** Whether a thread's first comment is a finding an AI review posted. */
+export const isAiFinding = (body: string): boolean => AI_FINDING.test(body.trim())
+
 const findingTitle = (body: string): string | null => {
   const matched = AI_FINDING.exec(body.trim())
   return matched === null ? null : (matched[1] ?? '').trim()
@@ -197,15 +200,37 @@ async function changedFiles($: EngineInterface, root: string, from: string): Pro
   return diff.ok ? lines(diff.stdout) : null
 }
 
+export type ListedReview = { id: string; body: string; commitId: string; url: string }
+
+/** The reviews on the PR, oldest first; null when they cannot be listed. */
+export async function listReviews($: EngineInterface, ref: PrRef, cwd: string | undefined): Promise<ListedReview[] | null> {
+  const reviews = await gh($, ['api', `repos/${ref.slug}/pulls/${ref.number}/reviews?per_page=100`], optionsOf(ref, cwd))
+  if (!reviews.ok) return null
+  return asArray(parseJson(reviews.stdout)).map(asRecord)
+    .map(review => ({ id: String(review.id ?? ''), body: str(review.body), commitId: str(review.commit_id), url: str(review.html_url) }))
+}
+
+export const isAiReviewBody = (body: string): boolean => body.startsWith(AI_REVIEW)
+
+export const aiReviewCount = (reviews: readonly ListedReview[]): number => reviews.filter(review => isAiReviewBody(review.body)).length
+
+/** The last review the pipeline already posted for this head (an AI review, or this body); body equality only when the head is unknown. */
+export const postedForHead = (reviews: readonly ListedReview[], body: string, headSha: string | undefined): ListedReview | null =>
+  reviews.filter(review => headSha === undefined
+    ? review.body === body
+    : review.commitId === headSha && (review.body === body || isAiReviewBody(review.body))).at(-1) ?? null
+
+/** The round the next AI review would be: one more than the AI reviews on the PR; null when the reviews cannot be listed. */
+export async function reviewRound($: EngineInterface, ref: PrRef, cwd: string | undefined): Promise<number | null> {
+  const reviews = await listReviews($, ref, cwd)
+  return reviews === null ? null : aiReviewCount(reviews) + 1
+}
+
 async function prFacts($: EngineInterface, ref: PrRef, options: Options): Promise<{ title: string; body: string; round: number } | null> {
-  const [pr, reviews] = await Promise.all([
-    gh($, ['api', `repos/${ref.slug}/pulls/${ref.number}`], options),
-    gh($, ['api', `repos/${ref.slug}/pulls/${ref.number}/reviews?per_page=100`], options),
-  ])
+  const [pr, round] = await Promise.all([gh($, ['api', `repos/${ref.slug}/pulls/${ref.number}`], options), reviewRound($, ref, options.cwd)])
   if (!pr.ok) return null
   const record = asRecord(parseJson(pr.stdout))
-  const posted = reviews.ok ? asArray(parseJson(reviews.stdout)).filter(review => str(asRecord(review).body).startsWith(AI_REVIEW)).length : 0
-  return { title: str(record.title), body: str(record.body), round: posted + 1 }
+  return { title: str(record.title), body: str(record.body), round: round ?? 1 }
 }
 
 const SPEC_SECTIONS = ['goal', 'today', 'expected', 'design', 'acceptance criteria', 'where', 'stays as it is', 'constraints', 'verify', 'decisions']
@@ -416,7 +441,7 @@ export function linkedTable(body: string, links: ReadonlyArray<{ path: string; l
   }).join('\n')
 }
 
-export type Posted = { url: string; event: ReviewEvent; comments: number; linked: boolean; refused: string[]; downgraded?: true }
+export type Posted = { url: string; event: ReviewEvent; comments: number; linked: boolean; refused: string[]; downgraded?: true; reused?: true }
 
 /** A review's comments list carries no `line`, so each returned comment takes the line of the posted one with its path and body. */
 async function linkFindings(
@@ -505,17 +530,25 @@ export async function postReview(
   }
 }
 
-export type LabelSwap = { added: string[]; removed: string[] } | { error: string }
+export type LabelSwap = { added: string[]; removed: string[]; labelsUnknown?: true } | { error: string }
 
-/** Swaps the AI review labels by verdict; a null label is skipped, and one `onPr` (the PR's labels, null when unread) lacks is not removed. */
+/** The PR's own spelling of each wanted label it carries, compared case-insensitively; null when the PR's labels are unknown. */
+export const labelsOnPr = (wanted: ReadonlyArray<string | null>, onPr: readonly string[] | null): string[] | null => {
+  if (onPr === null) return null
+  const names = new Set(wanted.filter((name): name is string => name !== null).map(name => name.toLowerCase()))
+  return [...new Set(onPr.filter(name => names.has(name.toLowerCase())))]
+}
+
+/** Swaps the AI review labels by verdict; a null label is skipped, only a label on the PR is removed, and none when `onPr` is null (unread). */
 export async function swapLabels(
   $: EngineInterface, ref: PrRef, cwd: string | undefined, labels: ProfileLabels, verdict: ReviewVerdict, onPr: readonly string[] | null,
 ): Promise<LabelSwap> {
   const [add, remove] = verdict === 'lgtm' ? [labels.aiLgtm, labels.aiChangesRequested] : [labels.aiChangesRequested, labels.aiLgtm]
   const added = add === null ? [] : [add]
-  const removed = remove === null || (onPr !== null && !onPr.includes(remove)) ? [] : [remove]
-  if (added.length === 0 && removed.length === 0) return { added, removed }
+  const removed = (labelsOnPr([remove], onPr) ?? []).filter(name => add === null || name.toLowerCase() !== add.toLowerCase())
+  const unknown = onPr === null ? { labelsUnknown: true as const } : {}
+  if (added.length === 0 && removed.length === 0) return { added, removed, ...unknown }
   const argv = ['pr', 'edit', String(ref.number), '--repo', ref.slug, ...added.flatMap(name => ['--add-label', name]), ...removed.flatMap(name => ['--remove-label', name])]
   const edited = await gh($, argv, optionsOf(ref, cwd))
-  return edited.ok ? { added, removed } : { error: edited.error }
+  return edited.ok ? { added, removed, ...unknown } : { error: edited.error }
 }

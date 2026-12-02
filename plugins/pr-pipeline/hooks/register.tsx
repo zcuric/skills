@@ -8,11 +8,11 @@ import { card, duration, elapsed, isHuman, isSettingsOpen, prCard, settingsGear,
 import type { PaneContext, PaneEvent } from './pane-pr'
 import { deltaReviewPrompt, failingRunIds, fixCiPrompt, heldKey, isPollDue, prRefOf, refreshPr, staleVerdictText, syncPrompt, tick } from './pr'
 import {
-  STAGES, closeRun, ensureHarnesses, followStoreOnce, isOpenRun, isSessionKey, liveOptions, loadRuns, loadSessionKeys, lookAtCwd, modelChip,
+  STAGES, closeRun, currentStageId, ensureHarnesses, followStoreOnce, isOpenRun, isSessionKey, liveOptions, loadRuns, loadSessionKeys, lookAtCwd, modelChip,
   pickedKeyFor, pipelineOptions, reopenRun, runConfidence, sessionScope, stageLabel,
 } from './runs'
 import { ARGUMENT_HINT, classifyTicket } from './ticket'
-import { afterBash, branchMoveBefore, handleTool, INPUT_SCHEMA, TOOL_DESCRIPTION } from './tool'
+import { afterBash, branchMoveBefore, handleTool, INPUT_SCHEMA, ledgerAgent, ledgerPush, pushGuardRefusal, TOOL_DESCRIPTION } from './tool'
 
 const runs = atom({ plugin: 'pr-pipeline', key: 'runs' } as const, {} as Runs)
 const selectedKey = atom({ plugin: 'pr-pipeline', key: 'selectedKey' } as const, null as string | null)
@@ -76,12 +76,6 @@ function prAttention($: EngineInterface, run: PipelineRun, snapshot: PrSnapshot 
 }
 
 /** The failed, else running, else next pending stage; undefined once every stage has ended. */
-function currentStageId(run: PipelineRun): StageId | undefined {
-  return (run.stages.find(stage => stage.status === 'failed')
-    ?? run.stages.find(stage => stage.status === 'running')
-    ?? run.stages.find(stage => stage.status === 'pending'))?.id
-}
-
 /** `◐ AI review`, `✕ Address`, `● done` for a run row. */
 function runBrief(run: PipelineRun): { text: string; tone: Tone } {
   const current = run.stages.find(stage => stage.id === currentStageId(run))
@@ -401,6 +395,8 @@ export const register: Register = (on, rawOptions) => {
     .catch((_$, _e, next) => ({ deny: `pr-pipeline: recording the stage failed: ${next.error.message ?? next.error.kind}` }))
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const refused = await pushGuardRefusal($, e.command)
+    if (refused !== null) return { deny: refused }
     const move = await branchMoveBefore($, e.command).catch(() => null)
     const ran = await next(e)
     if (ran.deny !== undefined) return ran
@@ -408,11 +404,17 @@ export const register: Register = (on, rawOptions) => {
       ? String((ran.result as { stdout: unknown }).stdout)
       : ''
     await afterBash($, e.command, stdout, move).catch(err => $.ui.toast(String(err)))
+    const outcome = typeof ran.result === 'object' && ran.result !== null ? (ran.result as Record<string, unknown>) : {}
+    const isCompleted = !('isError' in ran && ran.isError === true) && outcome.interrupted !== true && outcome.backgroundTaskId === undefined
+    if (isCompleted) await ledgerPush($, e.command).catch(() => undefined)
     return ran
   }).catch((_$, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId !== undefined) return next(e)
+    if (e.agentId !== undefined) {
+      await ledgerAgent($, { agentId: e.agentId, durationMs: e.durationMs, ...(e.usage !== undefined ? { usage: e.usage } : {}) }).catch(() => undefined)
+      return next(e)
+    }
     void refreshIfStale($).catch(err => $.ui.toast(String(err)))
     void lookAtCwd($, false).catch(err => $.ui.toast(String(err)))
     return next(e)

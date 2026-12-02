@@ -1,12 +1,12 @@
 # Stage 1: enhance
 
-Stage 1 settles everything the later stages read: the tracker, the repo profile, the review backend, the task class and its routing, and whether the ticket is defined enough to build. Then it asks the person one question, once, and never again. Settle the setup below in the order the Steps at the end give.
+Stage 1 settles everything the later stages read: the tracker, the repo profile, the review backend, the task class and its routing, and whether the ticket is defined enough to build. Then it asks the person one question, once, and never again.
 
 **Tracker.** Read `trackers.md` from this skill's directory at stage 1, every run: it has the detection order, how to fetch the ticket, and the key, title prefix, link line, branch key and comment command per tracker that stages 2, 3 and 9 use.
 
 ### Repo profile
 
-Call `{ action: "profile" }` right after `start`. It returns `{ source, path?, fromBase?, discovered?, base?, baseRef?, changedGuarded?, newGuarded?, profile, criteriaDir }` (`base` and `baseRef` as `SKILL.md` gives them): the profile from `.pr-pipeline.json` or `.claude/pr-pipeline.json`, or discovered from the repo when neither exists, with every default filled, and `criteriaDir` as an absolute path the tool has already created. Use `profile` and that `criteriaDir` (`<criteriaDir>` below) everywhere. With `source: "discovered"`, record the `discovered` line as a stage-1 `note` and offer the save in the stage-1 question; on Save call `{ action: "profile", save: true }`, which writes `.pr-pipeline.json` untracked (commits add named paths only, so it never enters one).
+Call `{ action: "profile" }` right after `start`. It returns `{ source, path?, fromBase?, discovered?, base?, baseRef?, baseStale?, guard, guardReason?, changedGuarded?, newGuarded?, profile, criteriaDir }` (`base` and `baseRef` as `SKILL.md` gives them): the profile from `.pr-pipeline.json` or `.claude/pr-pipeline.json`, or discovered from the repo when neither exists, with every default filled, and `criteriaDir` as an absolute path the tool has already created. Use `profile` and that `criteriaDir` (`<criteriaDir>` below) everywhere. With `source: "discovered"`, record the `discovered` line as a stage-1 `note` and offer the save in the stage-1 question; on Save call `{ action: "profile", save: true }`, which writes `.pr-pipeline.json` untracked (commits add named paths only, so it never enters one).
 
 ### Review backend
 
@@ -38,13 +38,13 @@ Routing, all claude unless the review backend is set to another harness (then th
 | copy | haiku · low, subagent | haiku · low | sonnet · low, if 6a runs it (rarely) | haiku · low | haiku · low |
 | style | sonnet · low, subagent | sonnet · low | sonnet · low, session, screenshots | sonnet · low | haiku · low |
 | quick-fix | sonnet · low, subagent | sonnet · medium | sonnet · low | sonnet · low | sonnet · low |
-| feature | opus · low, session | opus · low | opus · low, session | sonnet · medium | sonnet · medium |
+| feature | opus · low, session | opus · high | opus · low, session | sonnet · medium | sonnet · medium |
 | query-perf | opus · low, session | opus · high | opus · low, with a measurement lane | sonnet · medium | opus · low |
 | business-logic | opus · high, session | opus · high | opus · low | opus · low | opus · high |
 | architecture | opus · high, session | opus · high | opus · low | opus · low | opus · high |
 | sensitive | opus · high, session | opus · high | opus · high, every lane | opus · high | opus · high |
 
-The Review column is the whole pass of stage 4. On the claude backend the review runs in passes (`pr-pipeline:review`, Passes): copy and style run the whole pass alone; quick-fix runs two focused passes at the routed model and effort; feature and every class above it run two focused passes at the routed model, `low` effort, beside the whole pass at the routed effort, raised to `high` when routed lower. Every class also gets the rules lane when the repo has rule files, and one checker that verifies every finding before it is posted. The E2E column is the model that drives the run when stage 6a decides to run it; whether it runs at all is 6a's call, for every class. The Check column is stage 7's independent acceptance check. The security lane runs at stage 4 for every class, at a depth the diff's surface decides; `sensitive` forces deep. Stage 5's fixes take the Implement column, in a subagent; stages 1, 3 and 9 and the rest of 5 and 7 run here on this session's model.
+The Review column is stage 4's one reviewer, at the effort it runs at (`pr-pipeline:review`, One reviewer). Every class also gets the rules lane when the repo has rule files, and one checker that verifies every finding before it is posted. The E2E column is the model that drives the run when stage 6a decides to run it; whether it runs at all is 6a's call, for every class. The Check column is stage 7's independent acceptance check. The security lane runs at stage 4 for every class, at a depth the diff's surface decides; `sensitive` forces deep. Stage 5's fixes take the Implement column, in a subagent; stages 1, 3 and 9 and the rest of 5 and 7 run here on this session's model.
 
 Derived tier: cheap → S, mid → M, high → L. Record it with `tier` on the stage-1 call and the class as a `note`: `Class: quick-fix · cost cheap · one validator, one test`. The stage-1 question offers "Models: as routed / opus everywhere" for this run; opus everywhere keeps each lane's routed effort and swaps the model. Record the choice as a `note`.
 
@@ -70,5 +70,5 @@ The spec this stage writes is the brief every later stage works from, so the ord
 6. Draft the spec in the format `spec-format.md` gives.
 7. Ask the stage-1 question, with the definition question or the spec check when one is due, and fold the answers into the spec's Decisions.
 8. Write the route to `<criteriaDir>/route.md`.
-9. Write the spec to `<criteriaDir>/spec.md`, for every tracker: it is the file the stage-2 brief points at. Then post the same text as a ticket comment headed "Pipeline spec" (the text tracker has no comment).
-10. Record the stage `done` with `tier`, the class `note`, the spec comment in `links`, and confidence: how complete the criteria are (100 when the ticket had explicit, testable criteria).
+9. Write the spec, headed `## Pipeline spec`, to `<criteriaDir>/spec.md`, for every tracker: it is the file the stage-2 brief points at. Then post that file as the ticket comment (`trackers.md`; the text tracker has none).
+10. Record the stage `done` with `tier`, the class `note`, the spec comment in `links` (a `comment` call links its own), and confidence: how complete the criteria are (100 when the ticket had explicit, testable criteria).

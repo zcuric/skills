@@ -19,6 +19,7 @@ import type {
   Tracker,
 } from '../types'
 import { currentBranch, detectHarnesses, git, openPrOfCheckout, repoRef } from './github'
+import { appendLedger } from './ledger'
 
 /** Before one key per run, every run sat under this one key. */
 const LEGACY_STORE_KEY = 'runs'
@@ -123,6 +124,13 @@ export const freshRun = (key: string, now: number): PipelineRun => ({
 })
 
 export const isOpenRun = (run: PipelineRun): boolean => run.closedAt === undefined
+
+/** The stage a run is on: the failed one, else the running one, else the first pending one. */
+export function currentStageId(run: PipelineRun): StageId | undefined {
+  return (run.stages.find(stage => stage.status === 'failed')
+    ?? run.stages.find(stage => stage.status === 'running')
+    ?? run.stages.find(stage => stage.status === 'pending'))?.id
+}
 
 /** What ties runs to this session: the keys it recorded to, and the run key of its cwd branch. */
 export type SessionScope = { keys: readonly string[]; cwdKey: string | null }
@@ -376,8 +384,10 @@ export async function changeRun(
   await followStoreOnce($)
   const now = await $.clock.now()
   let changed: PipelineRun | undefined
+  let before: PipelineRun | undefined
   await update($, runs, all => {
     const previous = all[key]
+    before = previous
     if (previous === undefined && options.create !== true) return all
     const existing = previous !== undefined ? normaliseRun(previous, key) : freshRun(key, now)
     const next = fn(existing)
@@ -391,7 +401,27 @@ export async function changeRun(
   })
   if (changed === undefined) throw new Error(`no run for ${key}`)
   await writeRun($, changed)
+  await ledgerStageChanges($, before, changed)
   return changed
+}
+
+/** One ledger line per stage whose status the change moved: every stage status change passes through `changeRun`. */
+async function ledgerStageChanges($: EngineInterface, before: PipelineRun | undefined, after: PipelineRun): Promise<void> {
+  for (const stage of after.stages) {
+    const was = before?.stages.find(known => known.id === stage.id)?.status ?? 'pending'
+    if (stage.status === was) continue
+    const model = after.models?.[stage.id]
+    const durationMs = stage.startedAt !== undefined && stage.finishedAt !== undefined ? stage.finishedAt - stage.startedAt : undefined
+    await appendLedger($, after, {
+      event: 'stage',
+      stage: stage.id,
+      status: stage.status,
+      attempt: stage.attempt ?? 1,
+      ...(model?.model !== undefined ? { model: model.model } : {}),
+      ...(model?.effort !== undefined ? { effort: model.effort } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    })
+  }
 }
 
 /** Moves the selection off a closed run, to the session's most recently updated open one; the stage detail and status line belong to the viewed run only. */
