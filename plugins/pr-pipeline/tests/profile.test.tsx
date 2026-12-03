@@ -37,6 +37,7 @@ test('profile reads .pr-pipeline.json, fills every default and creates the crite
       titlePrefix: '[{key}]',
       linkLine: '[{key}]({url})',
       prBody: 'visual-pr',
+      ambition: 'minimal',
       labels: {
         typeBug: 'bug', typeFeature: null, stateReview: null, aiChangesRequested: null, aiLgtm: null, aiVerified: null, readyToMerge: null, needsWork: null,
       },
@@ -62,6 +63,19 @@ test('profile reads .pr-pipeline.json, fills every default and creates the crite
   const run = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: 'feature/abc-123' })).result))
   expect(run.criteriaDir).toBe('/home/dev/.claude/pipeline/o-r/ABC-123')
   expect(run.mergeMethod).toBe('merge')
+})
+
+test('profile keeps a given ambition, passing an unknown one through as it does an unknown prBody', async ($, on) => {
+  boot(on)
+  mock.store(on)
+  const files: Record<string, string> = { '/repo/.pr-pipeline.json': JSON.stringify({ ambition: 'open' }) }
+  fakeFs(on, files)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/abc-123', ticket: 'ABC-123' })
+  const profileOf = async () => JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/abc-123' })).result)).profile
+  expect((await profileOf()).ambition).toBe('open')
+  files['/repo/.pr-pipeline.json'] = JSON.stringify({ ambition: 'huge', prBody: 'fancy' })
+  expect(await profileOf()).toMatchObject({ ambition: 'huge', prBody: 'fancy' })
 })
 
 test('without a profile file, discovery fills base, merge method, labels, checks, rules and branches', async ($, on) => {

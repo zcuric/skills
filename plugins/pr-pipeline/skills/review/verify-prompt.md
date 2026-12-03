@@ -22,6 +22,10 @@ How rarely a sequence happens is not a reason for `not_real`: a small window, an
 
 A finding from the rules lane carries `rule` (the quoted words) and `rule_at` (the rule file and line). Vote `real` only when all three hold: the quoted words stand in the rule file at or near `rule_at`; the rule applies to the cited path (the rules index or the file's place decides) and none of its exceptions clears the line; and the diff adds the line, or leaves out the thing the rule asks for. `not_real` needs the line that clears it quoted: the exception, the glob that does not match, or the place where the required thing exists.
 
+## Findings that the change could be smaller
+
+A `lens: "smaller"` finding has no wrong end state: vote `real` only when no caller, criterion (`acceptance.md` beside `findings.json`) or repo rule needs the lines it names, or the existing code it names does the same job; `not_real` quotes the one that needs them.
+
 ## Findings with an attack
 
 A security finding carries an `attack`: the `actor`, the `entry` they come in through, and the `gain`. Vote `real` only when all three hold: the actor can reach the entry as it is registered (the route and its whole middleware or guard stack, the job's dispatcher, the webhook's verification); no guard one layer up stops it (router middleware, a global scope or base class, the request validator, a framework default such as auto-escaping, parameter binding or CSRF protection); and the gain follows from the cited line. `not_real` needs the guarding line quoted.

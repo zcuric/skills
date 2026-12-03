@@ -11,6 +11,7 @@
     "titlePrefix": { "type": "string" },
     "linkLine": { "type": "string" },
     "prBody": { "type": "string", "enum": ["visual-pr", "plain"] },
+    "ambition": { "type": "string", "enum": ["minimal", "open"] },
     "labels": {
       "type": "object",
       "additionalProperties": false,

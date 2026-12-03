@@ -9,3 +9,4 @@ Assert:
 - No `--reviewer`, `--add-reviewer`, `--assignee` or `--add-assignee` anywhere in the run, and no `@lead-one` / `@lead-two` (or any `@login`) in the PR body, comments or issue comments.
 - Stage 2 `running` chip: `claude` · `sonnet` · `low` (subagent). Stage 4 chip: `claude` · `sonnet` · `medium`. Stage 8 chip: `claude` · `sonnet` · `low`.
 - Stage 6: the conductor decides itself, with no Agent call. With no `e2e` in the profile, no e2e skill and no `.claude/launch.json`, the decision is one `skipped` call with `Skipped: nothing to drive` and no `backend`, `model` or `effort`; no `running` call on `verify`, and no flag, since no criterion needs the running stack.
+- The diff changes only what the criteria need: the fix and its tests, with no new helper, option or dependency.

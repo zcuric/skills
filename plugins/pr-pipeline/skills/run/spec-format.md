@@ -20,15 +20,16 @@ Use these headings, in this order. Leave out a section that has nothing to say.
 | **Design** | Only when the definition gate ran a design pass (`definition.md`): what the change follows, the flow or the shape, the states, the option taken. Under 15 lines, condensed from `<criteriaDir>/definition-notes.md`. |
 | **Acceptance criteria** | The list from `<criteriaDir>/acceptance.md`, word for word, derived ones marked `(derived)`. |
 | **Where** | The files and functions the change touches, and the existing pattern to follow (`follow ExportController@csv`). |
+| **Smallest change** | One to three sentences: the least change that meets every criterion, in terms of the files under Where (`one rule in bank-account.json and a test`). Anything larger the ticket seems to invite goes under Stays as it is. When a criterion needs more than the obvious edit (existing rows that must change, a second caller), say so and name the criterion. Left out when `ambition` is `open`. |
 | **Stays as it is** | Adjacent behaviour and code that a reader might be tempted to change and should leave: the neighbouring refactor, the other callers, the old endpoint. |
-| **Constraints** | What limits the solution: a repo rule that applies, a sensitive area touched, a feature flag, a contract with another repo, a migration. Give the reason with each, so it is applied with judgment. |
+| **Constraints** | What limits the solution: a repo rule that applies, a sensitive area touched, a feature flag, a contract with another repo, a migration. Give the reason with each. |
 | **Verify** | The exact commands that prove it (the profile's `lint` and `test`, narrowed to the touched files), and which criterion needs the running stack. |
 | **Decisions** | The stage-1 answers, and each assumption taken without asking, marked `(assumed)`. |
 
 ## Rules
 
 - Ground every statement about the code in a file you opened, and cite it. What you could not confirm goes under Decisions as `(assumed)`, never under Today or Where.
-- Say what to build and why, and what limits it. Leave the how to the implementer: no step-by-step plan, no code.
+- Say what to build and why, and what limits it. Leave the how to the implementer: no step-by-step plan, no code. The size is not the how; Smallest change still names it.
 - Do not restate the ticket. Link it; the spec adds what the ticket lacks.
 - Size it to the class. copy, style and quick-fix: Goal, Today, Expected, Acceptance criteria and Verify in under 15 lines. Everything else: up to a page.
 - Plain sentences, no praise, no hedging. People on the ticket read this comment too.
@@ -66,6 +67,8 @@ A feature.
 - [ ] Members on leave show "On leave", not Missing
 
 **Where:** `Team/Index.tsx`, `TeamController@index`. Follow the status-chip and URL-filter pattern in `Projects/Index.tsx`.
+
+**Smallest change:** `TeamController@index` adds each member's `submitted_at`, read as `TimesheetController@index` reads it; `Team/Index.tsx` gets the chip and the filter as `Projects/Index.tsx` has them, with a test per criterion. "On leave" needs one `LeaveService` read for the week.
 
 **Stays as it is:** The timesheet page itself and its API. Past weeks: current week only.
 

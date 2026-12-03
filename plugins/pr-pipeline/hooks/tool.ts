@@ -388,6 +388,7 @@ async function applyProfile(
       criteriaDir,
       mergeMethod: profile.mergeMethod,
       labels: profile.labels,
+      ...(resolved.result.baseRef !== undefined ? { baseRef: resolved.result.baseRef } : {}),
       ...(takesGuardedAtStart(existing, isProfileCall, resolved.result) ? { guardedAtStart: changedGuarded ?? [] } : {}),
     }
     const stale = resolved.result.baseStale === true ? withFlagOnce(profiled, BASE_STALE_FLAG) : profiled
@@ -1255,16 +1256,11 @@ async function unreadyLabels($: EngineInterface, key: string, run: PipelineRun):
   return failed === null ? { added, removed } : { error: failed }
 }
 
-/** After a push from a run labelled ready, takes the label back off once the checkout's HEAD is not the commit it was given for. */
-async function unreadyAfterPush($: EngineInterface, { dir, key }: PushTarget): Promise<void> {
+/** After a push from a run labelled ready, takes the label back off once the pushed HEAD is not the commit it was given for. */
+async function unreadyAfterPush($: EngineInterface, key: string, sha: string | undefined): Promise<void> {
   const run = (await read($, runs))[key]
-  if (run?.readyHead === undefined) return
-  const head = await git($, ['rev-parse', 'HEAD'], dir)
-  const sha = head.ok ? head.stdout.trim() : ''
-  if (!SHA.test(sha) || sha === run.readyHead) return
-  const current = (await read($, runs))[key]
-  if (current === undefined || !isLive(current)) return
-  const swapped = await unreadyLabels($, key, current)
+  if (sha === undefined || run?.readyHead === undefined || sha === run.readyHead || !isLive(run)) return
+  const swapped = await unreadyLabels($, key, run)
   if ('error' in swapped) {
     await changeRun($, key, existing => withFlagOnce(existing, `Ready label not removed: ${swapped.error}`))
     return
@@ -1279,12 +1275,34 @@ async function unreadyAfterPush($: EngineInterface, { dir, key }: PushTarget): P
   if (isCleared) await appendLedger($, saved, { event: 'labels', state: 'review', ...swapped, auto: true })
 }
 
-/** Ledgers each `git push` in a command that ran and succeeded from the checkout of a live run, then, off the Bash call's path, unreadies it. */
+const SHORTSTAT = /(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?/
+
+/**
+ * Ledgers each `git push` in a command that ran and succeeded from the checkout of a live run, with the branch's size against its
+ * base and the pushed HEAD, none when HEAD is the previous push line's; then, off the Bash call's path, unreadies each run.
+ */
 export async function afterPush($: EngineInterface, command: string): Promise<void> {
   const targets = await pushTargets($, command)
-  for (const { dir, branch, run } of targets) await appendLedger($, run, { event: 'push', dir, branch })
+  const pushed: Array<{ key: string; sha: string | undefined }> = []
+  for (const { dir, branch, key, run } of targets) {
+    const head = await git($, ['rev-parse', 'HEAD'], dir).catch(() => null)
+    const sha = head?.ok === true && SHA.test(head.stdout.trim()) ? head.stdout.trim() : undefined
+    pushed.push({ key, sha })
+    try {
+      const text = run.criteriaDir === undefined ? '' : await $.fs.read(ledgerPath(run.criteriaDir)).catch(() => '')
+      const lastPush = (typeof text === 'string' ? text : '').split('\n').filter(line => line.includes('"event":"push"')).at(-1) ?? ''
+      if (sha !== undefined && /"head":"(\w+)"/.exec(lastPush)?.[1] === sha) continue
+      const stat = run.baseRef === undefined ? null : await git($, ['diff', '--shortstat', `${run.baseRef}...HEAD`], dir)
+      const size = stat?.ok === true ? SHORTSTAT.exec(stat.stdout) : null
+      await appendLedger($, run, {
+        event: 'push', dir, branch,
+        ...(size !== null ? { additions: Number(size[2] ?? 0), deletions: Number(size[3] ?? 0), files: Number(size[1]) } : {}),
+        ...(sha !== undefined ? { head: sha } : {}),
+      })
+    } catch {}
+  }
   void (async () => {
-    for (const target of targets) await unreadyAfterPush($, target).catch(() => undefined)
+    for (const { key, sha } of pushed) await unreadyAfterPush($, key, sha).catch(() => undefined)
   })()
 }
 
@@ -1409,7 +1427,7 @@ export const TOOL_DESCRIPTION =
   'ready needs low risk, every criterion yes, an lgtm review-post of the current PR head, verify done or skipped, acceptance skipped or done with criteria, and no stage flag starting Guarded change allowed, Guarded paths not checked or CI fix cap reached; a later push of another commit swaps ready back to review and flags the run: { added, removed, labelsUnknown?, skipped? }. ' +
   'action "comment" (target pr|issue, file in <criteriaDir>, stage?, label?, attach? paths in <criteriaDir>, attached relative to the file\'s directory; ~/ is home) posts the file and links it on the stage; issue is for a github tracker only: { url, attached?, attachSkipped? }. ' +
   'action "sync" merges origin/<base> into the run\'s clean checkout, never pushing or aborting; a merge already in progress answers merging: { synced, head?, behindBy?, upToDate?, merging?, conflicts? }. ' +
-  'action "ledger" summarizes <criteriaDir>/ledger.jsonl: stage times and attempts, distinct agents, turns and tokens, the conductor\'s turns and tokens, pushes, reviews, comments, label states, outside findings; "detail": "full" adds its path. ' +
+  'action "ledger" summarizes <criteriaDir>/ledger.jsonl: stage times and attempts, distinct agents, turns and tokens, the conductor\'s turns and tokens, pushes (each push line carries the branch\'s additions, deletions and files against its base, and a push of the head already ledgered writes none; "diff" gives the first and last), reviews, comments, label states, outside findings; "detail": "full" adds its path. ' +
   'A title, body, reply, comment or review that mentions an @login or @org/team outside backticks is refused.'
 
 export const INPUT_SCHEMA = {

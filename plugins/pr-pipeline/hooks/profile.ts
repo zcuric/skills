@@ -282,6 +282,7 @@ function withDefaults(given: Found, rest: { tracker?: Tracker }): RepoProfile {
     titlePrefix: given.titlePrefix ?? perTracker.titlePrefix,
     linkLine: given.linkLine ?? perTracker.linkLine,
     prBody: given.prBody ?? 'visual-pr',
+    ambition: given.ambition ?? 'minimal',
     labels: { ...NO_LABELS, ...given.labels },
     lint: given.lint ?? '',
     test: given.test ?? '',

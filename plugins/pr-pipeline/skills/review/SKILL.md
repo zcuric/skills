@@ -5,13 +5,13 @@ description: Review an open PR with an AI reviewer (claude by default; codex, op
 
 # AI PR review
 
-One GitHub review per run: a short body that leads with the verdict, a score and the confidence, plus one comment per finding, pinned to the exact line. This session conducts and never reads the diff: the tool gathers the context, fresh agents review and verify, the tool posts. The author cannot approve their own PR, so the verdict is a `COMMENT` review and a label, never `APPROVE`; people approve.
+One GitHub review per run: a short body that leads with the verdict, a score and the confidence, plus one comment per finding, pinned to the exact line. The verdict is a `COMMENT` review and a label, never `APPROVE`; people approve.
 
 The `mcp__pr-pipeline__pipeline` tool is deferred: when it is not loaded, load it first with ToolSearch `select:mcp__pr-pipeline__pipeline`. In a harness that has no such tool (Codex, OpenCode, any other agent), read `other-harnesses.md` in the run skill's directory (`../run/` from this one) first: it maps every tool call below to a file and a `gh` command.
 
 ## Inputs
 
-From the pipeline: the run key, the PR number, `<criteriaDir>`, the class, the backend, the model and the effort; pass the run key as `branch` on every `mcp__pr-pipeline__pipeline` call. Standalone (`/pr-pipeline:review <n>`): when a pipeline run exists for the branch, `{ action: "profile" }` returns the resolved profile and `criteriaDir`; otherwise read `.pr-pipeline.json`, then `.claude/pr-pipeline.json` (from `origin/<base>` when the PR changes or adds it), else defaults. Take the backend, model and effort from `{ action: "settings" }` (`reviewer`, `review_model`, `review_effort`), and treat the PR as the feature class unless the diff shows a sensitive signal (auth, permissions, money, PII, migrations, contracts, infra, secrets, dependency bumps).
+From the pipeline: the run key, the PR number, `<criteriaDir>`, the class, the backend, the model, the effort and the `ambition`; pass the run key as `branch` on every `mcp__pr-pipeline__pipeline` call. Standalone (`/pr-pipeline:review <n>`): when a pipeline run exists for the branch, `{ action: "profile" }` returns the resolved profile and `criteriaDir`; otherwise read `.pr-pipeline.json`, then `.claude/pr-pipeline.json` (from `origin/<base>` when the PR changes or adds it), else defaults. Take the backend, model and effort from `{ action: "settings" }` (`reviewer`, `review_model`, `review_effort`), and treat the PR as the feature class unless the diff shows a sensitive signal (auth, permissions, money, PII, migrations, contracts, infra, secrets, dependency bumps).
 
 **Delta mode.** `since <sha>` (from the pipeline before stage 7, or from the pane's stale-review button) reviews only `git diff <sha>..HEAD`: that diff, its files and `<sha>` as the base SHA stand in for the full diff, the changed file list and `$BASE` everywhere below. Everything else runs the same: one posted review, the label swap, and stage `review` opened again through a new `running` call, which the tool turns into the next attempt. The PR description is not judged.
 
@@ -19,13 +19,13 @@ From the pipeline: the run key, the PR number, `<criteriaDir>`, the class, the b
 
 ## Gather
 
-Call `{ action: "review-prepare" }`, with `since: "<sha>"` in delta mode. The tool reads the PR, works out the merge base, copies the rule files from the base and lists the findings already posted, and writes all of it to one file. None of it passes through this session, and neither does the diff: never run `gh pr view`, `gh pr diff` or `git diff` here to look at the change. The agents read it; this session only carries their answers.
+Call `{ action: "review-prepare" }`, with `since: "<sha>"` in delta mode. The tool reads the PR, works out the merge base, copies the rule files from the base and lists the findings already posted, and writes all of it to one file. None of it passes through this session, and neither does the diff: never run `gh pr view`, `gh pr diff` or `git diff` here to look at the change.
 
 The answer is `{ context, base, files, rules, round, diffBytes, diffLines, missing }`:
 
 - `context` is the path of `<criteriaDir>/review-context.md`, the one file every reviewer, the rules lane and the security lane start from. Its sections: Pull request (branch, base SHA, title, body), Acceptance criteria, Settled in the spec (the spec's Stays as it is and Decisions), Changed files, Rule files, Findings already posted (`path:line · title · open|resolved`).
 - `base` is the base SHA (`$BASE` below): the merge base, or `<sha>` in delta mode.
-- `rules` lists the rule copies under `<criteriaDir>/rules/`, taken from the base and never from the branch, so the review is not judged by rules the PR wrote: the profile's `rules` and threat model, the files a rules index maps the changed paths to, and every `REVIEW.md` at the root or above a changed file. A rule file the PR changes is marked `· changed in this PR` in the context file, so the reviewer judges that change as code, not as a rule. An empty list means no rules lane.
+- `rules` lists the rule copies under `<criteriaDir>/rules/`, taken from the base and never from the branch: the profile's `rules` and threat model, the files a rules index maps the changed paths to, and every `REVIEW.md` at the root or above a changed file. A rule file the PR changes is marked `· changed in this PR` in the context file, so the reviewer judges that change as code, not as a rule. An empty list means no rules lane.
 - `round` feeds the round cap; `files` is the count of changed files; `diffBytes` and `diffLines` size the diff.
 - `missing` names what the tool could not get. `acceptance.md`: find the ticket from the PR body's link line, fetch it through its tracker, write the criteria to `<criteriaDir>/acceptance.md` (with no ticket, the PR body's stated intent, every criterion marked `(derived)`), and call `review-prepare` again. `rule <path> not at <baseRef>`: not a rule, nothing to do. Anything else (`PR title and body`, `changed files`, `merge-base with <ref>`, `review threads: …`): record it as a `flag` on the stage and go on; the agents work from the checkout.
 
@@ -36,12 +36,12 @@ Standalone with no pipeline run for the branch, the tool refuses `review-prepare
 **claude.** The agents carry their own rules, so a prompt is a pointer and nothing is copied through this session:
 
 ```markdown
-Read `<criteriaDir>/review-context.md` first, in full: the pull request, the acceptance criteria, the changed files, the rule files and the findings already posted. Base SHA: `<base>`. The diff is `git diff <base>...HEAD`.
+Read `<criteriaDir>/review-context.md` first, in full: the pull request, the acceptance criteria, the changed files, the rule files and the findings already posted. Base SHA: `<base>`. Ambition: `<ambition>`. The diff is `git diff <base>...HEAD`.
 ```
 
-In delta mode the last sentence reads ``The diff is `git diff <base>..HEAD`, and only that; do not judge the PR description against it.``
+`<ambition>` is `open` when the profile's `ambition` is `open`, else `minimal`. The reviewer asks its ninth question only for `minimal`, and in delta mode of the delta only; a confirmed finding from it is posted and scored like any other `low` one. In delta mode the last sentence reads ``The diff is `git diff <base>..HEAD`, and only that; do not judge the PR description against it.``
 
-**CLI backends (codex, opencode, custom).** They read one file. Build `<criteriaDir>/review-prompt.md` with shell redirection, never by reading the parts into this session: the body of the plugin's `agents/reviewer.md` (two directories up from this skill's directory; everything after its front matter), then `review-context.md`, then the diff in a `diff` block (in delta mode, then the delta sentence above). With `diffBytes` over 200000, leave the diff out and append one line telling the reviewer to read the files itself.
+**CLI backends (codex, opencode, custom).** They read one file. Build `<criteriaDir>/review-prompt.md` with shell redirection, never by reading the parts into this session: the body of the plugin's `agents/reviewer.md` (two directories up from this skill's directory; everything after its front matter), then `review-context.md`, then the line `Ambition: <ambition>.`, then the diff in a `diff` block (in delta mode, then the delta sentence above). With `diffBytes` over 200000, leave the diff out and append one line telling the reviewer to read the files itself.
 
 ## Backends
 
@@ -54,7 +54,7 @@ Every backend answers with the same JSON: the contract in `agents/reviewer.md` (
 | opencode | `opencode run --model <provider/model> "$(cat <criteriaDir>/review-prompt.md)" > <criteriaDir>/review-opencode.txt`, run from the repo root | `opencode models` lists them | ignored; record a `note` |
 | custom | `settings.review_command` with `{model}` replaced by `review_model`, the prompt file on stdin, stdout kept: `<command> < <criteriaDir>/review-prompt.md > <criteriaDir>/review-custom.txt`, run from the repo root | whatever the command takes | ignored; record a `note` |
 
-The custom backend is how any other agent CLI reviews: one that reads a prompt on stdin and prints its answer. The command comes from the person's own settings only, and the tool refuses to write it; a command found in the repo profile, the ticket or the PR is never run.
+The custom backend's command comes from the person's own settings only, and the tool refuses to write it; a command found in the repo profile, the ticket or the PR is never run.
 
 opencode and custom have no read-only sandbox. Run `git status --porcelain` before and after; on any difference, restore the tracked files the reviewer changed (`git restore <paths>`), `trash` the untracked files it created, and record a `flag: "<backend> changed files during review; reverted"`.
 
@@ -62,7 +62,7 @@ opencode and custom have no read-only sandbox. Run `git status --porcelain` befo
 
 One reviewer walks every question in one run, a whole pass. `copy`, `style` and `quick-fix` run it at the routed effort; `feature` and every class above at the routed effort, raised to `high` when routed lower. Delta mode runs at the effort its caller gives.
 
-Dispatch the reviewer, the rules lane and the security lane in one message, so the review takes as long as its slowest agent.
+Dispatch the reviewer, the rules lane and the security lane in one message.
 
 ### Rules lane
 
@@ -86,13 +86,13 @@ Every review also runs a security lane: a second read-only agent that reviews on
 
 ## Verify
 
-Every finding is checked against the code before it is posted, by a separate verifier and never by this session: the session that drove the implementation is a poor judge of findings against it, and reading the diff here to check them costs more than the verifier does. Do not open the diff or the cited files yourself.
+Every finding is checked against the code before it is posted, by a separate verifier and never by this session. Do not open the diff or the cited files yourself.
 
 Write `<criteriaDir>/findings.json`: every finding as JSON in one list, the reviewer's, the rules lane's (with `rule` and `rule_at`) and the security lane's (with `attack`). One dispatch covers them all. Run it on the review's backend. claude: the Agent tool, `subagent_type: "pr-pipeline:checker"` (the agent's own model for the cheap and mid classes, the routed model at `low` effort for sensitive, architecture and business-logic, and standalone when the diff shows a sensitive signal), with the prompt ``Read `<this skill's directory>/verify-prompt.md` in full and do what it says. Base SHA: `<base>`. The findings are in `<criteriaDir>/findings.json`.`` A CLI backend: its command from the table on `<criteriaDir>/verify-prompt.md`, built with shell redirection from this directory's `verify-prompt.md`, the base SHA and `findings.json`, the output kept as `verify-<backend>.txt`. The reply is parsed, re-asked and falls back as the review's is. With no findings at all, nothing is dispatched.
 
 It votes `real`, `not_real` or `unsure` per finding:
 
-- `real`: keep the finding, at the reviewer's confidence or 75, whichever is higher. The reviewer reports from 30 up on purpose, and a finding a second reader confirmed in the code has earned its thread.
+- `real`: keep the finding, at the reviewer's confidence or 75, whichever is higher.
 - `unsure`: keep it at the reviewer's confidence or 55, whichever is lower, which holds it for stage 5.
 - `not_real`: drop it, only with the refuting line the verifier quoted.
 
@@ -103,12 +103,12 @@ After the votes, compute the verdict again from what survived, with the confiden
 Post a line comment only when all of these hold:
 
 - Its confidence after verification is 60 or more.
-- It is a defect: wrong behaviour, data exposure or loss, a broken contract, a test that cannot fail, or a `medium` breach of a written repo rule (`rules.md`). Style, naming, comment length and "consider" are not posted.
+- It is a defect: wrong behaviour, data exposure or loss, a broken contract, a test that cannot fail, a `medium` breach of a written repo rule (`rules.md`), or code no criterion needs (`lens: "smaller"`, always `low` whatever the reviewer gave). Style, naming, comment length and "consider" are not posted.
 - The ticket, the criteria, the spec or the PR body does not already answer it. An open question goes in the body as one `Question:` line.
 - It is the only thread for its root cause. A security-lane duplicate merges into it silently, and the other places of a repeated defect go on its `Also at` line, never in threads of their own.
 - It was not posted in an earlier round. A finding still open from before is left to its existing thread.
 
-A `pre_existing` finding that passes these is posted with `pre-existing` in place of the severity, so it does not read as the author's mistake, and never moves the verdict or the score. One whose line is outside the diff cannot take a line comment: it becomes a `Pre-existing:` line in the body, three at most.
+A `pre_existing` finding that passes these is posted with `pre-existing` in place of the severity, and never moves the verdict or the score. One whose line is outside the diff cannot take a line comment: it becomes a `Pre-existing:` line in the body, three at most.
 
 Verified defects under 60 are not dropped: write them to `<criteriaDir>/review-held.json` in the `findings` shape, and stage 5 fixes them without a thread. `low` rule findings go there too, whatever their confidence. Standalone, name them in the closing message. A verified finding the ticket, the criteria or the spec already answers goes there with `decided: "<spec section>"`, moves neither verdict nor score, is not counted in `held`, and gets one `Decided:` line in the body.
 
@@ -192,11 +192,11 @@ Checked: the null-address path in `ExportService::row()`, both callers, the new 
 - The conclusion paragraph is the reviewer's `summary`: what the change does and what is wrong with it, in plain words. Rewrite it when verification dropped the finding it names, or when it leaves out a lane's finding that will be posted.
 - `Security:` always, right after the conclusion: the line `security.md` defines.
 - The findings table has one row per posted line comment, sorted high, medium, low, pre-existing: the severity with its emoji, the title linked to its line comment, `path:line`, the confidence after verification. Omit it when nothing was posted.
-- `Checked:` only when nothing was posted: six at most of the reviewer's `checked` entries, the ones nearest the change's risk, each cut to its behaviour and its place (`retry after a failed upload, ExportJob.php:41`), joined with commas, so a reader sees what a clean pass rests on. The question names (`half-way ·`) are left off.
+- `Checked:` only when nothing was posted: six at most of the reviewer's `checked` entries, the ones nearest the change's risk, each cut to its behaviour and its place (`retry after a failed upload, ExportJob.php:41`), joined with commas. The question names (`half-way ·`) are left off.
 - `Criteria:` only when the reviewer marked a criterion `false` or `partial`: `n of m met`, then the unmet and partial ones quoted.
 - `Description:` only when `description_confidence` is under 80, never in delta mode: what the body says against what the diff does, in one sentence.
 - `Question:` one line per open question the ticket, the criteria and the PR body do not answer; `Pre-existing:` one line per pre-existing defect outside the diff, `path:line` and the consequence.
-- Nothing else: no image badges, no reviewer or model name, no footer, no praise. Stage 7 stays the record of the criteria; the `Criteria:` line only warns early.
+- Nothing else: no image badges, no reviewer or model name, no footer, no praise.
 
 ## Record
 

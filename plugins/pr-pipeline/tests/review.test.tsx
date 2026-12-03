@@ -673,6 +673,17 @@ test('a push of a new commit after ready swaps ready back to review, flags the r
   expect(world.editsSince()).toHaveLength(1)
 })
 
+test('a push of a new commit takes the ready label off even when the ledger cannot be read or written', async ($, on) => {
+  const world = await readyWorld($, on)
+  Object.defineProperty(world.files, `${DIR}/ledger.jsonl`, { get: () => { throw new Error('EIO') }, configurable: true, enumerable: true })
+  world.checkout.head = 'e'.repeat(40)
+  world.world.view = prView({ headRefOid: 'e'.repeat(40), labels: [{ name: 'ready' }] })
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await world.clock.settle()
+  expect(world.editsSince()).toEqual([['gh', 'pr', 'edit', '42', '--repo', 'o/r', '--add-label', 'review', '--remove-label', 'ready']])
+  expect((await world.runOf()).readyHead).toBeUndefined()
+})
+
 test('a push of the commit labelled ready leaves the labels alone', async ($, on) => {
   const world = await readyWorld($, on)
   await $.tool.call({ tool: 'Bash', command: 'git push' })
@@ -682,7 +693,7 @@ test('a push of the commit labelled ready leaves the labels alone', async ($, on
   expect(JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: world.branch })).result))).not.toHaveProperty('stale')
 })
 
-test('a later labels state clears the ready head, so a push of a new commit reads no HEAD and makes no gh pr call', async ($, on) => {
+test('a later labels state clears the ready head, so a push of a new commit makes no gh pr call', async ($, on) => {
   const world = await readyWorld($, on)
   await $.tool.call({ tool: TOOL, action: 'labels', branch: world.branch, state: 'needsWork' })
   expect((await world.runOf()).readyHead).toBeUndefined()
@@ -692,7 +703,7 @@ test('a later labels state clears the ready head, so a push of a new commit read
   await world.clock.settle()
   const after = world.calls.slice(before)
   expect(ran(after, 'gh', 'pr')).toEqual([])
-  expect(ran(after, 'git', 'rev-parse', 'HEAD')).toEqual([])
+  expect(ran(after, 'git', 'rev-parse', 'HEAD')).toHaveLength(1)
 })
 
 test('a labels call whose gh edit fails keeps the ready head and ledgers nothing', async ($, on) => {
@@ -730,13 +741,13 @@ test('a failed swap after a push flags why and keeps the ready head', async ($, 
   expect(run.stages.flatMap((stage: { flags: string[] }) => stage.flags)).toEqual([expect.stringMatching(/^Ready label not removed: .*403/)])
 })
 
-test('a push from a run never labelled ready reads no HEAD and edits no label', async ($, on) => {
+test('a push from a run never labelled ready edits no label', async ($, on) => {
   const world = await postWorld($, on, { body: 'x', comments: [] }, () => POSTED)
   const before = world.calls.length
   await $.tool.call({ tool: 'Bash', command: 'git push' })
   await world.clock.settle()
   const after = world.calls.slice(before)
-  expect(ran(after, 'git', 'rev-parse', 'HEAD')).toEqual([])
+  expect(ran(after, 'git', 'rev-parse', 'HEAD')).toHaveLength(1)
   expect(ran(after, 'gh', 'pr', 'edit')).toEqual([])
   expect(ledgerOf(world.files, DIR).filter(line => line.event === 'push')).toHaveLength(1)
 })

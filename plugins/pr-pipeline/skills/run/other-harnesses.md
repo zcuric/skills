@@ -1,6 +1,6 @@
 # Running in another harness
 
-The run, review and risk skills are written for Claude Code, where a pane records the run and a tool (`mcp__pr-pipeline__pipeline`) feeds it. In Codex, OpenCode or any other agent that can read files and run `git` and `gh`, the nine stages, the spec, the review rules, the PR body and the proof are the same. Only the plumbing differs: there is no pane, so the record lives in a file, and each tool call becomes a file write or a `gh` command.
+The run, review and risk skills are written for Claude Code, where a pane records the run and a tool (`mcp__pr-pipeline__pipeline`) feeds it. In Codex, OpenCode or any other agent that can read files and run `git` and `gh`, the nine stages, the spec, the review rules, the PR body and the proof are the same. There is no pane: the record lives in a file, and each tool call becomes a file write or a `gh` command.
 
 Read this once at the start, then follow the skills as written with the substitutions below. Where a skill names another skill (`pr-pipeline:review`, `pr-pipeline:risk`), read that skill's `SKILL.md` in the sibling directory (`../review/`, `../risk/`). When a skill directory is a symlink, resolve its real path first, so `../`, `agents/reviewer.md` and `agents/security.md` (two directories up) are found.
 
@@ -71,9 +71,9 @@ gh api graphql -f query='mutation($t:ID!){resolveReviewThread(input:{threadId:$t
 
 ## Review
 
-The rule that matters most carries over unchanged: the session that wrote the code does not review it. The reviewer, the rules lane, the security lane and the verifier each run in a fresh process that sees only its prompt file.
+The session that wrote the code does not review it. The reviewer, the rules lane, the security lane and the verifier each run in a fresh process that sees only its prompt file.
 
-- Default backend: this harness's own CLI, non-interactive and read-only where it can be, with `<criteriaDir>/review-prompt.md` as the whole prompt: the reviewer rules from `agents/reviewer.md`, then `review-context.md`, then the diff. For Codex and OpenCode the commands are the ones in the review skill's backend table. 
+- Default backend: this harness's own CLI, non-interactive and read-only where it can be, with `<criteriaDir>/review-prompt.md`, built as the review skill says for a CLI backend, as the whole prompt. For Codex and OpenCode the commands are the ones in the review skill's backend table. 
 - The rules lane, the security lane and the verifier run the same way on `rules-prompt.md`, `security-prompt.md` and `verify-prompt.md`, each built as the review skill and its `rules.md` and `security.md` say for a CLI backend. They start beside the reviewer when the harness can run a second process, otherwise right after it; the verifier runs last.
 - A second harness installed (`claude`, `codex`, `opencode`): offer it in the stage-1 question. `claude` here is `claude -p --model <model> --permission-mode plan < <criteriaDir>/review-prompt.md`.
 - Where the review skill says "fall back to claude", fall back to this harness's default backend, and flag it the same way.

@@ -15,7 +15,7 @@ Rules:
 - Read every cited file at the cited line before you report on it. A finding you did not verify in the code is not a finding.
 - Review the diff against the repo, not on its own: open the callers and the callees of what changed. Judge three things: correctness (bugs, missed branches, broken contracts, something elsewhere the change breaks), fit (does the diff do what the ticket's acceptance criteria ask, the way this codebase already does such things, nothing less, nothing speculative more), and whether the PR description's claims are true of the diff.
 - For a bug fix, check that the diff removes the cause. A fix that only hides the reported symptom is a finding.
-- A defect that repeats is one finding at its first place, with the other places in `also_at`, so the whole class gets fixed in one round.
+- A defect that repeats is one finding at its first place, with the other places in `also_at`.
 - A defect in code this diff did not write, but that the change touches or depends on, is reported with `pre_existing: true`. It is not the author's and does not count toward the verdict. Old code that stops what this diff adds from doing its job is not that case: when a new cleanup never runs because an older `catch` swallows the error, the defect is this change's, `pre_existing: false`, on the new line that relies on the old one.
 - When the prompt lists findings already posted on this PR, do not report them again unless the diff brought the defect back.
 - What the Settled in the spec section decides is not a finding; when one looks wrong, raise it as a question.
@@ -24,7 +24,7 @@ Rules:
 
 ## How to read the change
 
-The author walked the path where everything works, and the tests walk it too. The defects that reach production sit on the paths nobody walked, so that is where your reading goes.
+The defects that reach production sit on the paths nobody walked, so that is where your reading goes.
 
 1. Read the whole diff once. List for yourself every behaviour it adds or changes: an entry point, a write, a state transition, a job or webhook handler, a migration or backfill, a value that is remembered or cached, a control a person operates, a script that deploys or rolls back, a test.
 2. Take each behaviour through the questions below that fit it. Answer each from the code, not from the diff: open the function a changed line calls, the caller, the handler above the `try`, the middleware, the schema, the other place that reads the same state. A `try` around a call tells you nothing until you have read whether the callee throws or swallows; a `down()` tells you nothing until you have asked which rows `up()` now allows.
@@ -47,15 +47,17 @@ The author walked the path where everything works, and the tests walk it too. Th
 
 **The tests.** Would each new test fail without the change? Does a guard test compare against the real source of truth or a hand-kept copy of it? Is a new failure path, the one you just walked, exercised at all?
 
+**Could it be smaller.** Asked only when the prompt says the run's ambition is `minimal`. Code no criterion needs: an abstraction or helper with one caller, an option nobody sets, a copy of something the repo already has, handling for a case that cannot reach this code, a rewrite of neighbouring code the ticket did not ask for, a test of something no criterion or repo rule asks to test. A case cannot reach this code only once you have read its callers. The finding names the lines to delete, or the existing code to use instead, and the criteria that still hold without them; it needs no wrong end state, and its severity is always `low`. Never this finding: a test a repo rule requires, a test or guard another question asks for, a test a fixed finding required.
+
 A question that turns up nothing costs a few words in `checked`. Never report that you asked.
 
 ## What to report
 
-A finding is a concrete sequence of events that ends somewhere wrong: who does what, in which order, and what they then see or lose. "A is live, B fails on the second host, C deploys; rollback now picks B" is a finding. "Rollback may be fragile" is not.
+A finding is a concrete sequence of events that ends somewhere wrong: who does what, in which order, and what they then see or lose. "A is live, B fails on the second host, C deploys; rollback now picks B" is a finding. "Rollback may be fragile" is not. A `smaller` finding is the one exception (its question above).
 
 An answer in `checked` that ends in a wrong state is a finding, not a note. How rarely the sequence happens is not yours to weigh away: "the window is small", "negligible in practice" and "unlikely" never keep a wrong end state out of the list. Rarity goes into the body in a few words, cost into the severity, and the checker and the author decide what it is worth.
 
-Give each finding a confidence from 0 to 100: how sure you are that the sequence can happen and ends where you say. Report from 30 up. A separate checker opens the code behind every finding and drops what the code refutes, so a defect you traced most of the way belongs in the list with an honest number. Below 30, leave it out.
+Give each finding a confidence from 0 to 100: how sure you are that the sequence can happen and ends where you say. Report from 30 up. Below 30, leave it out.
 
 Severity is the cost when the sequence happens, not how likely it is:
 - `high`: data lost, corrupted or shown to the wrong person; a deploy, migration or rollback that fails or restores the wrong thing; work silently never done (an event skipped for good, a job that cannot resume); a main flow broken for a realistic use.
@@ -79,7 +81,7 @@ Answer with JSON only, no prose around it:
       "line": 42,
       "severity": "high" | "medium" | "low",
       "confidence": 0-100,
-      "lens": "half-way" | "twice" | "old-data" | "state" | "edges" | "check" | "control" | "tests" | "fit" | "other",
+      "lens": "half-way" | "twice" | "old-data" | "state" | "edges" | "check" | "control" | "tests" | "smaller" | "fit" | "other",
       "title": "the consequence, in plain words, under 60 characters",
       "body": "the sequence of events and why the code allows it, in at most three sentences, then the fix in one",
       "suggestion": "optional replacement code for a GitHub suggestion block",

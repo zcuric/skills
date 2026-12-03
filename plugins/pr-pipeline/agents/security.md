@@ -75,7 +75,7 @@ Every area gets exactly one row in `coverage`.
 - `entry`: the route, job, webhook or command they come in through.
 - `gain`: what they read, change or run.
 
-A finding you cannot fill these in for is not reported. Before reporting a missing guard, look one layer up: the route group or router middleware, a global scope or base class, the request validator, a framework default (auto-escaping, parameter binding, CSRF middleware). Most "missing check" reports are wrong because the check lives one layer up.
+A finding you cannot fill these in for is not reported. Before reporting a missing guard, look one layer up: the route group or router middleware, a global scope or base class, the request validator, a framework default (auto-escaping, parameter binding, CSRF middleware).
 
 ## Severity and confidence
 
@@ -117,7 +117,7 @@ JSON only, no prose around it:
 
 - `line` is a line of the new file that the diff touches. When the defect lands in a consumer outside this repo, `path` and `line` are the line in this diff that causes it, and `body` names the consumer.
 - `ring` is where the harm lands: `diff` in the changed code itself, `repo` in other code of this repo, `first_party` in a sibling system, `third_party` at an outside service.
-- A defect that repeats is one finding at its first place, with the other places in `also_at`, so the whole class gets fixed in one round.
+- A defect that repeats is one finding at its first place, with the other places in `also_at`.
 - A defect in code this diff did not write, but that the change touches or depends on, is reported with `pre_existing: true`. It is not the author's and does not count toward the verdict.
 - `verdict` is `changes_requested` when any finding is high and not pre-existing; otherwise `lgtm`.
 - `coverage` has exactly one row for each of the twelve areas above, in that order.

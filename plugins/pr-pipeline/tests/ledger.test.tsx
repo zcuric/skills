@@ -19,12 +19,12 @@ const ROUTES: Route[] = [
   [['git', 'rev-parse', 'HEAD'], { stdout: `${'a'.repeat(40)}\n` }],
 ]
 
-type Setup = { withDir?: boolean; denyLedger?: boolean; hooks?: () => void }
+type Setup = { withDir?: boolean; denyLedger?: boolean; hooks?: () => void; routes?: Route[] }
 
 /** A run on feature/current; `withDir` false leaves the profile uncalled, `denyLedger` fails every ledger write. */
-const setup = async ($: Engine, on: Parameters<typeof boot>[0], { withDir = true, denyLedger = false, hooks }: Setup = {}) => {
+const setup = async ($: Engine, on: Parameters<typeof boot>[0], { withDir = true, denyLedger = false, hooks, routes = [] }: Setup = {}) => {
   hooks?.()
-  const booted = boot(on, ROUTES)
+  const booted = boot(on, [...routes, ...ROUTES])
   mock.store(on)
   const files: Record<string, string> = {}
   on('fs.read', (_$, e) => (e.path in files ? { value: files[e.path] ?? '' } : { deny: `ENOENT: ${e.path}` }))
@@ -158,6 +158,39 @@ test('a push from a run whose proof is done is ledgered, and from a closed run i
   await $.tool.call({ tool: TOOL, action: 'close' })
   await $.tool.call({ tool: 'Bash', command: 'git push' })
   expect(ledgerOf(files, DIR).filter(entry => entry.event === 'push')).toHaveLength(1)
+})
+
+test('a push line carries the branch size against the base and the pushed HEAD, and a push of the same HEAD writes no line', async ($, on) => {
+  const checkout = { head: 'a'.repeat(40), stat: ' 3 files changed, 10 insertions(+), 2 deletions(-)\n' as string | null }
+  const { files } = await setup($, on, {
+    hooks: () => fakeBash(on),
+    routes: [
+      [['git', 'rev-parse', 'HEAD'], () => ({ stdout: `${checkout.head}\n` })],
+      [['git', 'diff', '--shortstat', 'origin/main...HEAD'], () => (checkout.stat === null ? { exitCode: 128, stderr: 'fatal: bad revision' } : { stdout: checkout.stat })],
+    ],
+  })
+  const push = async (): Promise<void> => {
+    await $.tool.call({ tool: 'Bash', command: 'git push' })
+  }
+  await push()
+  await push()
+  checkout.head = 'c'.repeat(40)
+  checkout.stat = ' 1 file changed, 4 insertions(+)\n'
+  await push()
+  checkout.head = 'd'.repeat(40)
+  checkout.stat = null
+  await push()
+  expect(ledgerOf(files, DIR).filter(entry => entry.event === 'push').map(({ t: _t, run: _run, event: _event, dir: _dir, branch: _branch, ...entry }) => entry)).toEqual([
+    { additions: 10, deletions: 2, files: 3, head: 'a'.repeat(40) },
+    { additions: 4, deletions: 0, files: 1, head: 'c'.repeat(40) },
+    { head: 'd'.repeat(40) },
+  ])
+  const summary = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'ledger' })).result))
+  expect(summary.diff).toEqual({ first: { additions: 10, deletions: 2, files: 3 }, last: { additions: 4, deletions: 0, files: 1 } })
+})
+
+test('summarizeLedger gives no diff when no push line carries a size', () => {
+  expect(summarizeLedger([line({ event: 'push', dir: '/repo', branch: 'b' }), line({ event: 'push', dir: '/repo', branch: 'b', head: 'a' })].join('\n'))).not.toHaveProperty('diff')
 })
 
 test('a main-loop turn is ledgered as the conductor while the session has one unfinished run', async ($, on) => {

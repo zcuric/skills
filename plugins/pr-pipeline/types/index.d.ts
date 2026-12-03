@@ -167,6 +167,8 @@ export type PipelineRun = {
   labels?: ProfileLabels
   /** The guarded files the branch already changed at a profile call before implement started; unset means none */
   guardedAtStart?: string[]
+  /** The base ref the last profile read resolved; the push ledger line measures the branch against it */
+  baseRef?: string
   /** Guarded paths a person allowed through guard-allow; "*" allows an unknown guard */
   guardAllowed?: string[]
   /** Fix pushes recorded through ci-fix, by normalised check name */
@@ -289,6 +291,8 @@ export type RepoProfile = {
   titlePrefix: string
   linkLine: string
   prBody: 'visual-pr' | 'plain'
+  /** `minimal` asks every stage for the smallest change that meets the criteria; `open` leaves the size to the run */
+  ambition: 'minimal' | 'open'
   labels: ProfileLabels
   lint: string
   test: string

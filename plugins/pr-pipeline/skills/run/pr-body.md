@@ -32,4 +32,4 @@ Stage 2's implementer picks the change outline the way a colleague would at a wh
 | A changed shape (interface, schema, request, response, enum) | a `diff` block of the shape, `-` old `+` new |
 | A flow with a decision, a skip or a failure path | a `mermaid` `flowchart TD`, 4–10 nodes named as steps in plain domain words, `{question?}` nodes with labelled `Yes`/`No` edges |
 
-One view, under 25 lines, and the only diagram in the body. It shows what the changed code does when it runs, so a reader who skips the diff learns the behaviour: never draw the pipeline, the review, or a map of which files changed. Keep the body under 1000 characters of prose; the views do not count. With `prBody: "plain"`: link line, the status strip, Summary and Test plan only.
+One view, under 25 lines, and the only diagram in the body. It shows what the changed code does when it runs: never draw the pipeline, the review, or a map of which files changed. Keep the body under 1000 characters of prose; the views do not count. With `prBody: "plain"`: link line, the status strip, Summary and Test plan only.

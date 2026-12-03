@@ -4,6 +4,7 @@
   "titlePrefix": "[{key}]",
   "linkLine": "[{key}]({url})",
   "prBody": "visual-pr",
+  "ambition": "minimal",
   "labels": {
     "typeBug": "bug",
     "typeFeature": "enhancement",

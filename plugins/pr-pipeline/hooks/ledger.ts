@@ -6,6 +6,8 @@ export type LedgerEvent = { event: string } & Record<string, unknown>
 
 type StageTotal = { attempts: number; durationMs: number; status: string }
 
+type Size = { additions: number; deletions: number; files: number }
+
 type Tokens = { durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number }
 
 export type LedgerSummary = {
@@ -18,6 +20,8 @@ export type LedgerSummary = {
   comments: number
   labels: string[]
   outsideFindings: { count: number; afterLgtm: number }
+  /** The branch size on the first and the last push line that carry one */
+  diff?: { first: Size; last: Size }
   events: number
   skipped: number
 }
@@ -65,8 +69,8 @@ const addTokens = (total: Tokens, entry: Record<string, unknown>): void => {
 }
 
 /**
- * Per-stage time and attempts, distinct agents and their turns' tokens, the conductor's turns and tokens, pushes, reviews, comments, label
- * states and outside findings; a malformed or unknown line counts as skipped.
+ * Per-stage time and attempts, distinct agents and their turns' tokens, the conductor's turns and tokens, pushes and the branch's first and
+ * last size, reviews, comments, label states and outside findings; a malformed or unknown line counts as skipped.
  */
 export function summarizeLedger(text: string): LedgerSummary {
   const summary: LedgerSummary = {
@@ -115,7 +119,13 @@ export function summarizeLedger(text: string): LedgerSummary {
     }
     if (entry.event === 'comment') summary.comments += 1
     if (entry.event === 'labels' && typeof entry.state === 'string') summary.labels.push(entry.state)
-    if (entry.event === 'push') summary.pushes += 1
+    if (entry.event === 'push') {
+      summary.pushes += 1
+      if (typeof entry.additions === 'number' && typeof entry.deletions === 'number' && typeof entry.files === 'number') {
+        const size = { additions: entry.additions, deletions: entry.deletions, files: entry.files }
+        summary.diff = { first: summary.diff?.first ?? size, last: size }
+      }
+    }
     if (entry.event === 'ci-fix') summary.ciFixPushes += 1
     if (entry.event === 'review') {
       lastVerdict = typeof entry.verdict === 'string' ? entry.verdict : null
