@@ -5,6 +5,7 @@
   "linkLine": "[{key}]({url})",
   "prBody": "visual-pr",
   "ambition": "minimal",
+  "until": "proof",
   "labels": {
     "typeBug": "bug",
     "typeFeature": "enhancement",

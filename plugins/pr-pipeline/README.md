@@ -29,7 +29,7 @@ claude plugin update pr-pipeline@zcuric
 - **Threads card**: unresolved review threads with their diff hunk, a reply box, Resolve, and Fix (hands the thread to the pipeline).
 - **Stage rows**: elapsed time, the attempt number when a stage ran again; open one for what the stage did, its warnings, the model that ran it, and for the acceptance stage every criterion with its evidence.
 - **Stale review**: commits pushed after the AI review show as `N commits since AI review · proof stale`; press it to have just those commits reviewed.
-- **Settings**: `⚙ Settings` at the top opens its own view for the review backend with its model and effort, the tracker and the merge method. Each is one click and applies to every run.
+- **Settings**: `⚙ Settings` at the top opens its own view for the review backend with its model and effort, the tracker, the merge method, where runs stop and the ambition. Each is one click and applies to every run.
 
 ## Starting a run
 
@@ -40,6 +40,9 @@ claude plugin update pr-pipeline@zcuric
 | `/pipeline owner/repo#123` | an issue in another repo |
 | `/pipeline <issue or PR URL>` | that issue; a PR URL picks up the open PR from the review stage on |
 | `/pipeline "add CSV export to the orders list"` | the task in words, no tracker |
+| `/pipeline ABC-123 until=implement` | implement without a PR: spec and local commits, nothing pushed |
+
+Two options may follow any of these: `until=<stage>` stops the run after that stage (`enhance`, `implement`, `pr` for the PR with no AI review, up to `proof`), and `ambition=minimal|open` sets this run's ambition. Saying it works too ("spec only", "no PR"). `/pipeline ABC-123 until=proof`, run from the stopped run's branch, carries it on from the first stage not done; run elsewhere, `start` names that branch.
 
 At the start it asks you one question, at most, covering only what it cannot decide alone (a gap in the ticket, the spec on risky or under-specified work, the review backend the first time, whether to save the repo's conventions). Everything else it decides and writes down in the pane.
 
@@ -83,7 +86,7 @@ The result is posted on the ticket as "Pipeline definition notes" and you get on
 
 **Write the criteria into the ticket.** Stage 1 copies the acceptance criteria word for word and every later stage checks against them. A ticket without criteria still runs, but they are derived and flagged, and the run's confidence drops. Three lines someone can test ("a due date in the past is refused, with the error under the field") do more than a paragraph of background.
 
-**Ask for more in the criteria.** The pipeline builds the smallest change that meets the criteria, unless the profile sets `ambition` to `open`. A ticket that wants more (a refactor, a second surface, old rows fixed) must say so in its criteria.
+**Ask for more in the criteria.** The pipeline builds the smallest change that meets the criteria, unless `ambition` is `open`. A ticket that wants more (a refactor, a second surface, old rows fixed) must say so in its criteria. The change is written the plainest way the code around it already works, with no class, generic, wrapper or config value the neighbours do not use for the same job. Its tests cover the behaviour that can break, one per criterion through the entry point a caller uses plus the new failure path, not framework behaviour, constants or a second input down a branch already tested.
 
 **Read the spec, not the transcript.** In the first minutes the spec lands on the ticket as a "Pipeline spec" comment: the goal, what happens today with the files it opened, the expected behaviour, what stays as it is, how it will be verified. On risky or under-specified work the run stops there and asks you to confirm it; on anything else, if the spec has the wrong idea, stop the run and fix the ticket. That is the cheapest moment to correct it.
 
@@ -116,7 +119,7 @@ The result is posted on the ticket as "Pipeline definition notes" and you get on
 What stage 4 does to keep its comments few and worth reading:
 
 - It reviews the diff against the repo, not on its own. It opens the callers and callees of what changed, and holds the change against the ticket's criteria and the claims in the PR description. For a bug fix it checks that the cause is gone, not only the symptom.
-- One reviewer walks the whole change, at high effort for features and anything riskier. Focused passes beside it were dropped: replayed on held-back PRs they added no defect the whole pass missed. The reviewer works through nine named questions (what stops half-way, what runs twice, old data and the way back, state that outlives the request, inputs at the edges, a check that says yes, a control a person operates, the tests, whether it could be smaller; the last is left out when the profile's `ambition` is `open`) and reports what it checked, not only what it found.
+- One reviewer walks the whole change, at high effort for features and anything riskier. Focused passes beside it were dropped: replayed on held-back PRs they added no defect the whole pass missed. The reviewer works through nine named questions (what stops half-way, what runs twice, old data and the way back, state that outlives the request, inputs at the edges, a check that says yes, a control a person operates, the tests, whether it could be smaller; the last is left out when the run's `ambition` is `open`) and reports what it checked, not only what it found.
 - The repo's written rules get their own lane. A cheap read-only agent holds every added line against the rule files as they are at the base, quotes the rule it says is broken, and leaves bugs to the reviewers. A rule that guards behaviour can become a thread; a convention is fixed quietly at stage 5.
 - Every finding is checked against the code before it is posted, by a separate checker that did not write it, for every class. A finding it confirms is posted; one it cannot settle is held for stage 5 without a thread; one is dropped only when the checker quotes the line that refutes it. The verdict and the score are computed from what survived.
 - Only defects are posted: wrong behaviour, data exposure or loss, a broken contract, a test that cannot fail. Each is one line comment that opens with the consequence. Style, naming and "consider" are never posted.
@@ -206,7 +209,7 @@ The prompts also work on their own, in any agent or in CI: [`agents/reviewer.md`
 
 ## Settings
 
-All in `/config` under `pr-pipeline`. `⚙ Settings` at the top of the pane opens a view that edits all of them: the reviewer with its model and effort (a list of claude models, or any model id for the other reviewers), the review command once the reviewer is `custom`, the tracker and the merge method:
+All in `/config` under `pr-pipeline`. `⚙ Settings` at the top of the pane opens a view that edits all of them: the reviewer with its model and effort (a list of claude models, or any model id for the other reviewers), the review command once the reviewer is `custom`, the tracker, the merge method, where runs stop and the ambition:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -216,6 +219,10 @@ All in `/config` under `pr-pipeline`. `⚙ Settings` at the top of the pane open
 | `review_command` | empty | Shell command for the `custom` backend: prompt on stdin, answer on stdout, `{model}` replaced with `review_model` |
 | `tracker` | `auto` | Force a tracker: `jira`, `github`, `linear`, `text` |
 | `merge_method` | `squash` | What the Merge button does: `squash`, `merge`, `rebase` |
+| `until` | `profile` | Stop after: `profile` follows the repo's `.pr-pipeline.json`, or one of the nine stage ids |
+| `ambition` | `profile` | `profile`, `minimal` or `open` |
+
+`until` and `ambition` resolve per run, first hit wins: the `/pipeline` option or `start` input, then your setting when it is not `profile`, then the repo profile, then the default (`proof`, `minimal`).
 
 ## The pipeline tool
 
@@ -223,8 +230,10 @@ The skills record and act through one tool, `mcp__pr-pipeline__pipeline`. Beside
 
 | Action | What it does |
 | --- | --- |
-| `pr-create` | Opens the PR against the run's base from `<criteriaDir>/pr-body.md` and adds the type and review labels; never requests reviewers |
-| `review-prepare`, `review-post` | Gather the review context into one file; post the review, swap the AI label and close the review stage. A fourth AI review on a PR is refused; a retried post reuses the review already on the head (`reused`), and `downgraded` marks an event that fell back to a comment |
+| `start` | Opens a run, or updates the open run on the same branch. Takes `until` and `ambition` for this run; an invalid value is refused with the valid ones; a new run for a ticket with an open run on another branch answers `An open run for this ticket is on branch "<branch>" (stopped after <stage>): to carry it on, check that branch out and call start there.` `status` carries `until` when it is not `proof`, and `profile` answers with the resolved `until` and `ambition`, plus `invalid` (`["until: \"implemnt\""]`) when the profile file holds a value that is not valid |
+| `stage` | A stage set `running` past the run's `until` is refused, naming the `start` call that carries the run on |
+| `pr-create` | Opens the PR against the run's base from `<criteriaDir>/pr-body.md` and adds the type and review labels; never requests reviewers. Refused when `until` is `enhance` or `implement` |
+| `review-prepare`, `review-post` | Gather the review context into one file; post the review, swap the AI label and close the review stage. A fourth AI review on a PR is refused, and both are refused when the run's `until` comes before `review`; a retried post reuses the review already on the head (`reused`), and `downgraded` marks an event that fell back to a comment |
 | `labels` | Swaps the state label (`review`, `verified`, `ready`, `needsWork`). `ready` is refused unless the risk is low, every criterion is met (and one is recorded), the review is `lgtm` and of the current PR head, e2e is done or skipped, and no flag asks for a human look (`Guarded change allowed`, `Guarded paths not checked`, `CI fix cap reached`). `added` lists only labels the PR did not already have. A later push of another commit swaps `ready` back to `review` (flag `Ready label removed: pushed after the proof`); when it cannot, the flag is `Ready label not removed: <error>` and the next push tries again. A `null` profile label answers `skipped`, not an error |
 | `comment` | Posts a file under `<criteriaDir>` as a PR or GitHub-issue comment, with attachments, and links it; `attached` echoes the `attach` paths as given once uploaded; `attachSkipped` says why none went up and `skippedPaths` lists them |
 | `pr-reply`, `pr-resolve` | Answer and resolve review threads |
@@ -250,7 +259,8 @@ Each repo can describe its conventions in `.pr-pipeline.json` at the root (or `.
 | `titlePrefix` | `[{key}]` for Jira and Linear, none for GitHub and text | Prefix of the PR title. Empty string for none. |
 | `linkLine` | `[{key}]({url})` for Jira and Linear, `Closes #{n}` for GitHub, none for text | First line of the PR body. Empty string for none. |
 | `prBody` | `visual-pr` | `visual-pr`: status strip, summary, details, one change diagram, test plan. `plain`: link line, status strip, summary, test plan. |
-| `ambition` | `minimal` | `minimal`: the spec names the smallest change, stage 1 derives criteria only from what the ticket asks, the implementer builds that change and names anything beyond it, and the reviewer asks whether it could be smaller. `open`: none of that, as before 0.21. |
+| `until` | `proof` | The last stage a run does: `enhance`, `implement`, `pr`, `review`, `address`, `verify`, `acceptance`, `risk`, `proof`. Before `pr`, nothing is pushed. A run option or your setting wins over it. |
+| `ambition` | `minimal` | `minimal`: the spec names the smallest change in its plainest form, stage 1 derives criteria only from what the ticket asks, the implementer builds that change with tests of what can break and names anything beyond it, and the reviewer asks whether it could be smaller. `open`: none of that, as before 0.21. |
 | `labels` | every key `null` (discovery matches existing labels by name) | Label names for `typeBug`, `typeFeature`, `stateReview`, `aiChangesRequested`, `aiLgtm`, `aiVerified`, `readyToMerge`, `needsWork`. `null` skips that label. Labels are never created. |
 | `lint` | discovered from `package.json`, `composer.json`, `Makefile`, `pyproject.toml`, `Cargo.toml`, `go.mod` | Lint command run before each push. |
 | `test` | discovered, as for `lint` | Test command; narrowed to touched files where the runner allows. |

@@ -45,6 +45,20 @@
       "description": "How the pane's Merge button merges",
       "options": ["squash", "merge", "rebase"],
       "default": "squash"
+    },
+    "until": {
+      "type": "string",
+      "title": "Stop after",
+      "description": "The last stage a run does; profile follows the repo's .pr-pipeline.json (default proof, the whole pipeline)",
+      "options": ["profile", "enhance", "implement", "pr", "review", "address", "verify", "acceptance", "risk", "proof"],
+      "default": "profile"
+    },
+    "ambition": {
+      "type": "string",
+      "title": "Ambition",
+      "description": "minimal asks for the smallest change that meets the criteria, open leaves the size to the run; profile follows the repo's .pr-pipeline.json (default minimal)",
+      "options": ["profile", "minimal", "open"],
+      "default": "profile"
     }
   }
 }

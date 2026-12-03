@@ -283,6 +283,7 @@ function withDefaults(given: Found, rest: { tracker?: Tracker }): RepoProfile {
     linkLine: given.linkLine ?? perTracker.linkLine,
     prBody: given.prBody ?? 'visual-pr',
     ambition: given.ambition ?? 'minimal',
+    until: given.until ?? 'proof',
     labels: { ...NO_LABELS, ...given.labels },
     lint: given.lint ?? '',
     test: given.test ?? '',
@@ -356,7 +357,8 @@ async function baseRefOf($: EngineInterface, root: string, base: string): Promis
 
 /**
  * The base ref, fetched first so a stale ref never passes the base's own commits off as the branch's, and the files the
- * checkout changes against its merge base with it (tracked files, committed or not, and untracked ones); a reason when unknown.
+ * checkout changes against its merge base with it (tracked files, committed or not, untracked ones and a profile file hidden by
+ * skip-worktree or assume-unchanged); a reason when unknown.
  */
 async function readBaseline($: EngineInterface, root: string, base: string | undefined): Promise<Baseline | { reason: string }> {
   if (base === undefined) return { reason: 'the base branch is unknown' }
@@ -369,7 +371,9 @@ async function readBaseline($: EngineInterface, root: string, base: string | und
   if (!diff.ok) return { reason: `the diff against ${ref.baseRef} failed: ${diff.error}` }
   const untracked = await git($, ['ls-files', '--others', '--exclude-standard'], root)
   if (!untracked.ok) return { reason: `the untracked files could not be listed: ${untracked.error}` }
-  const changed = [...new Set([...lines(diff.stdout), ...lines(untracked.stdout)])]
+  const tagged = await git($, ['ls-files', '-v', '--', ...PROFILE_FILES], root).catch(() => null)
+  const hidden = tagged?.ok === true ? lines(tagged.stdout).filter(line => /^(S|[a-z]) /.test(line)).map(line => line.slice(2)) : []
+  const changed = [...new Set([...lines(diff.stdout), ...lines(untracked.stdout), ...hidden])]
   return { ...ref, changed }
 }
 

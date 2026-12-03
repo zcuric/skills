@@ -35,7 +35,7 @@ Internal only. ⚠️ = 3, 👀 = 2, ✅ = 1. Weights: Impact 2, Verification 2,
 
 ## Output
 
-Return exactly this, so the caller can paste it and the pipeline can parse it:
+Return exactly this:
 
 ```markdown
 **🟢 Merge risk: low**

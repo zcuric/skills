@@ -12,6 +12,7 @@
     "linkLine": { "type": "string" },
     "prBody": { "type": "string", "enum": ["visual-pr", "plain"] },
     "ambition": { "type": "string", "enum": ["minimal", "open"] },
+    "until": { "type": "string", "enum": ["enhance", "implement", "pr", "review", "address", "verify", "acceptance", "risk", "proof"] },
     "labels": {
       "type": "object",
       "additionalProperties": false,

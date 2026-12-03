@@ -39,9 +39,9 @@ import type { ListedReview, Posted } from './review'
 import { STRIP_STAGES, writeStrip } from './strip'
 import type { StripOutcome } from './strip'
 import {
-  BACKENDS, CLAUDE_MODELS, EFFORTS, STAGES, TRACKERS, addSessionKey, branchOfKey, changeRun, closeRun, currentStageId, ensureHarnesses, followStoreOnce,
+  AMBITIONS, BACKENDS, CLAUDE_MODELS, EFFORTS, STAGES, TRACKERS, addSessionKey, branchOfKey, changeRun, closeRun, currentStageId, ensureHarnesses, followStoreOnce,
   freshRun, isOpenRun, isSessionKey, isStageId, isTrunk, openPane, pipelineOptions, rekeyRun, repoFor, resolveRun, runCheckout, runKey, runKeyOf,
-  sessionScope, shortModel, stageLabel, watchPr, worktreeOf, writeConfig,
+  runModes, sessionScope, shortModel, stageLabel, watchPr, worktreeOf, writeConfig,
 } from './runs'
 import type { ResolvedRun } from './runs'
 
@@ -388,6 +388,7 @@ async function applyProfile(
       criteriaDir,
       mergeMethod: profile.mergeMethod,
       labels: profile.labels,
+      profileUntil: profile.until,
       ...(resolved.result.baseRef !== undefined ? { baseRef: resolved.result.baseRef } : {}),
       ...(takesGuardedAtStart(existing, isProfileCall, resolved.result) ? { guardedAtStart: changedGuarded ?? [] } : {}),
     }
@@ -399,10 +400,25 @@ async function applyProfile(
   return { ok: true, result: { ...resolved.result, ...(newGuarded !== undefined ? { newGuarded } : {}) } }
 }
 
-async function profileAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
+async function profileAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun, options: PipelineOptions): Promise<ToolAnswer> {
   const resolved = await applyProfile($, key, run, { save: input.save === true, isProfileCall: true })
   if (!resolved.ok) return deny(resolved.error)
-  return { result: JSON.stringify(input.detail === 'guard' ? guardAnswer(resolved.result) : resolved.result) }
+  if (input.detail === 'guard') return { result: JSON.stringify(guardAnswer(resolved.result)) }
+  const { profile } = resolved.result
+  const invalid = [
+    ...(isStageId(profile.until) ? [] : [`until: "${String(profile.until)}"`]),
+    ...(AMBITIONS.includes(profile.ambition) ? [] : [`ambition: "${String(profile.ambition)}"`]),
+  ]
+  const modes = runModes(run, options, profile)
+  return { result: JSON.stringify({ ...resolved.result, profile: { ...profile, ...modes }, ...(invalid.length > 0 ? { invalid } : {}) }) }
+}
+
+/** Why `what` must not run: its stage comes after the run's resolved until; null when it does not. */
+const pastUntilRefusal = (run: PipelineRun, options: PipelineOptions, what: string, id: StageId): string | null => {
+  const { until } = runModes(run, options)
+  const index = (stage: StageId): number => STAGES.findIndex(meta => meta.id === stage)
+  if (index(id) <= index(until)) return null
+  return `${what} is past this run's until ("${until}"). To carry on, call start for the same ticket with until: "${id}" or later.`
 }
 
 async function stripAnswer($: EngineInterface, run: PipelineRun): Promise<ToolAnswer> {
@@ -882,30 +898,34 @@ export async function handleTool($: EngineInterface, input: PipelineToolInput, o
   if (input.effort !== undefined && !EFFORTS.includes(input.effort)) return deny(`"effort" must be one of ${EFFORTS.join(', ')}.`)
   if (input.tracker !== undefined && !TRACKERS.includes(input.tracker)) return deny(`"tracker" must be one of ${TRACKERS.join(', ')}.`)
   if (input.status !== undefined && !STATUSES.includes(input.status)) return deny(`"status" must be one of ${STATUSES.join(', ')}.`)
+  if (input.until !== undefined && !isStageId(input.until)) return deny(`"until" must be one of ${STAGES.map(s => s.id).join(', ')}.`)
+  if (input.ambition !== undefined && !AMBITIONS.includes(input.ambition)) return deny(`"ambition" must be one of ${AMBITIONS.join(', ')}.`)
   if (input.confidence !== undefined && !isPercent(input.confidence)) {
     return deny('"confidence" must be a percentage from 0 to 100: 92, not 0.92.')
   }
   const resolved = await resolveRun($, input)
   if (resolved === null) return deny('no branch given and none checked out.')
-  const answer = await runAnswer($, input, resolved)
+  const answer = await runAnswer($, input, resolved, options)
   if (!('result' in answer) || READ_ONLY.includes(input.action)) return answer
   const isOpened = await addSessionKey($, resolved.key)
   if (input.action === 'start' && !isOpened) void openPane($).catch(() => undefined)
   return answer
 }
 
-async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved: ResolvedRun): Promise<ToolAnswer> {
+async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved: ResolvedRun, options: PipelineOptions): Promise<ToolAnswer> {
   const { key } = resolved
   await followStoreOnce($)
   const all = await read($, runs)
   const before = all[key]
   const now = await $.clock.now()
 
-  if (input.action === 'start') return startAnswer($, input, resolved, before, now)
+  if (input.action === 'start') return startAnswer($, input, resolved, before, now, options)
   if (before === undefined || (before.prOnly && RUN_ONLY.includes(input.action))) return deny(noRunText(key, all))
   if (input.action === 'status') {
     const stale = await staleOf($, before)
-    return { result: JSON.stringify({ ...(input.detail === 'full' ? before : runSummary(before)), ...(stale !== null ? { stale } : {}) }) }
+    const { until } = runModes(before, options)
+    const { until: _stored, ...shown } = input.detail === 'full' ? before : runSummary(before)
+    return { result: JSON.stringify({ ...shown, ...(until !== 'proof' ? { until } : {}), ...(stale !== null ? { stale } : {}) }) }
   }
   if (input.action === 'close') {
     await closeRun($, key)
@@ -918,13 +938,20 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
     return { result: JSON.stringify(prAnswer(state.snapshot, input.detail)) }
   }
   if (input.action === 'pr-reply' || input.action === 'pr-resolve') return threadAnswer($, input, key)
-  if (input.action === 'profile') return profileAnswer($, input, key, before)
+  if (input.action === 'profile') return profileAnswer($, input, key, before, options)
   if (input.action === 'strip') return stripAnswer($, before)
+  if (input.action === 'review-prepare' || input.action === 'review-post') {
+    const past = pastUntilRefusal(before, options, input.action, 'review')
+    if (past !== null) return deny(past)
+  }
   if (input.action === 'review-prepare') return reviewPrepareAnswer($, input, key, before)
   if (input.action === 'review-post') return reviewPostAnswer($, input, key, before)
   if (input.action === 'guard-allow') return guardAllowAnswer($, input, key)
   if (input.action === 'ci-fix') return ciFixAnswer($, input, key)
-  if (input.action === 'pr-create') return prCreateAnswer($, input, key, before)
+  if (input.action === 'pr-create') {
+    const past = pastUntilRefusal(before, options, 'pr-create', 'pr')
+    return past !== null ? deny(past) : prCreateAnswer($, input, key, before)
+  }
   if (input.action === 'labels') return labelsAnswer($, input, key, before)
   if (input.action === 'comment') return commentAnswer($, input, key, before)
   if (input.action === 'sync') return syncAnswer($, key, before)
@@ -944,6 +971,9 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
   }
 
   if (input.action === 'unlink') return unlinkAnswer($, input, key, stageId, before)
+
+  const past = input.status === 'running' ? pastUntilRefusal(before, options, `stage "${stageId}"`, stageId) : null
+  if (past !== null) return deny(past)
 
   if (stageId === 'proof' && input.status === 'done') {
     const blocking = before.stages.filter(stage => stage.id !== 'proof' && isOpenStage(stage))
@@ -1046,8 +1076,8 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
 /** A run the engine still guards and ledgers: open, not merged and not a PR followed without a run, whatever its stages say. */
 const isLive = (run: PipelineRun): boolean => isOpenRun(run) && run.mergedAt === undefined && run.prOnly !== true
 
-/** A live run still being driven: its proof not done. */
-const isUnfinished = (run: PipelineRun): boolean => isLive(run) && run.stages.find(stage => stage.id === 'proof')?.status !== 'done'
+/** A live run still being driven: the stage its resolved until names not done. */
+const isUnfinished = (run: PipelineRun, until: StageId): boolean => isLive(run) && run.stages.find(stage => stage.id === until)?.status !== 'done'
 
 async function startAnswer(
   $: EngineInterface,
@@ -1055,16 +1085,24 @@ async function startAnswer(
   resolved: ResolvedRun,
   before: PipelineRun | undefined,
   now: number,
+  options: PipelineOptions,
 ): Promise<ToolAnswer> {
   const { key } = resolved
   const prUrl = repairedPrUrl(input.prUrl)
   const isNewTicket = before?.ticket !== undefined && input.ticket !== undefined && input.ticket !== before.ticket
-  if (isNewTicket && isUnfinished(before) && !isTrunk(before.branch) && input.replace !== true) {
+  if (isNewTicket && isUnfinished(before, runModes(before, options).until) && !isTrunk(before.branch) && input.replace !== true) {
     return deny(
       `${key} has an unfinished run for ${before.ticket}. Start ${input.ticket} on a fresh branch off the base (its own worktree) ` +
       'and pass that branch as "branch", or pass "replace": true to drop the other run.',
     )
   }
+  const ticket = input.ticket?.toLowerCase()
+  const elsewhere = before !== undefined || ticket === undefined ? undefined : Object.values(await read($, runs)).find(other =>
+    other.key !== key && other.repo === resolved.repo?.slug && isOpenRun(other) && other.prOnly !== true && other.ticket?.toLowerCase() === ticket)
+  const lastDone = elsewhere?.stages.filter(stage => stage.status === 'done').at(-1)?.id ?? 'no stage'
+  const carryOn = elsewhere === undefined
+    ? ''
+    : ` An open run for this ticket is on branch "${elsewhere.branch}" (stopped after ${lastDone}): to carry it on, check that branch out and call start there.`
   const checkout = (await worktreeOf($, branchOfKey(key), resolved.cwd)) ?? resolved.cwd
   // Starting a closed run reopens it; a merged PR closes it again five minutes after the next fetch.
   const run = await changeRun($, key, ({ closedAt: _closedAt, mergedAt: _mergedAt, prOnly: _prOnly, ...kept }) => {
@@ -1080,6 +1118,8 @@ async function startAnswer(
       repo: (input.repo ? resolved.repo?.slug : undefined) ?? existing.repo ?? resolved.repo?.slug,
       host: existing.host ?? resolved.repo?.host,
       cwd: checkout,
+      until: input.until ?? existing.until,
+      ambition: input.ambition ?? existing.ambition,
     }
   }, { create: true })
   if (isNewTicket) await update($, prStates, all => Object.fromEntries(Object.entries(all).filter(([known]) => known !== key)))
@@ -1091,7 +1131,7 @@ async function startAnswer(
     : ''
   return {
     result: `Pipeline run opened for ${key}${run.ticket ? ` (${run.ticket})` : ''}. ` +
-      `Run key: ${key} — pass it as "branch" from any other session, worktree or subagent.${moves}`,
+      `Run key: ${key} — pass it as "branch" from any other session, worktree or subagent.${moves}${carryOn}`,
   }
 }
 
@@ -1339,9 +1379,9 @@ export async function ledgerAgent($: EngineInterface, finished: FinishedAgent): 
 export type ConductorTurn = { durationMs: number; usage?: TurnUsage }
 
 /** Ledgers a main-loop turn on the session's one unfinished run: its time and tokens; nothing when the session has none or several. */
-export async function ledgerConductor($: EngineInterface, turn: ConductorTurn): Promise<void> {
+export async function ledgerConductor($: EngineInterface, turn: ConductorTurn, options: PipelineOptions): Promise<void> {
   const scope = await sessionScope($)
-  const mine = Object.values(await read($, runs)).filter(run => isSessionKey(run.key, scope) && isUnfinished(run))
+  const mine = Object.values(await read($, runs)).filter(run => isSessionKey(run.key, scope) && isUnfinished(run, runModes(run, options).until))
   if (mine.length !== 1) return
   await appendLedger($, mine[0], { event: 'conductor', durationMs: turn.durationMs, ...usageTokens(turn.usage) })
 }
@@ -1379,7 +1419,10 @@ export async function pushGuardRefusal($: EngineInterface, command: string): Pro
 
 export const TOOL_DESCRIPTION =
   'Records progress of the PR pipeline the pr-pipeline:run skill drives, keyed by repo and branch. ' +
-  'action "start" opens a run (ticket, ticketUrl, tracker, title, repo, tier S|M|L, prUrl); ' +
+  'action "start" opens a run (ticket, ticketUrl, tracker, title, repo, tier S|M|L, prUrl, until: the last stage it does, ambition minimal|open); ' +
+  'a start for the run\'s own ticket sets until and ambition and keeps the stages; a new run whose ticket has an open run on another branch of the repo names that branch and its last done stage. ' +
+  'A run\'s until and ambition are its own, else the until and ambition settings unless "profile", else the profile\'s, else proof and minimal. ' +
+  '"running" on a stage after the run\'s until is refused, and so are pr-create when until is enhance or implement and review-prepare and review-post when it is before review; a run whose until stage is done counts as finished. ' +
   'it refuses to replace another ticket\'s unfinished run on the same non-base branch unless "replace" is true. ' +
   'action "stage" sets one stage (enhance, implement, pr, review, address, verify, acceptance, risk, proof) ' +
   'to a status (running, done, failed, skipped) with a one-line summary; "running" on a finished stage starts its next attempt. ' +
@@ -1396,8 +1439,8 @@ export const TOOL_DESCRIPTION =
   'action "settings" returns the review settings and detected tools; "set" writes settings ' +
   '(reviewer claude|codex|opencode|custom; review_command, the custom reviewer\'s shell command, is returned but only a person sets it, and custom is refused without one). ' +
   'action "profile" resolves the repo profile (.pr-pipeline.json, then .claude/pr-pipeline.json, else discovery from gh and the build files), ' +
-  'fills every default, creates the criteria directory and returns ' +
-  '{ source, path?, fromBase?, discovered?, base?, guard, guardReason?, baseStale?, baseRef?, changedGuarded?, newGuarded?, profile, criteriaDir }; ' +
+  'fills every default (its ambition and until are the run\'s resolved values; invalid lists a file value that is not valid, as <field>: "<value>"), creates the criteria directory and returns ' +
+  '{ source, path?, fromBase?, discovered?, base?, invalid?, guard, guardReason?, baseStale?, baseRef?, changedGuarded?, newGuarded?, profile, criteriaDir }; ' +
   '"detail": "guard" keeps only guard, guardReason, baseStale, base, baseRef, changedGuarded, newGuarded. ' +
   'base is the run\'s PR base, else the default branch; baseRef (origin/<base>) is fetched on every call, and when it cannot be the existing origin/<base>, then the local <base>, is used with baseStale ' +
   '(the engine then flags the run once); guard "unknown" (with guardReason) means the guarded files could not be read, never that none changed, and flags the run once; ' +
@@ -1410,7 +1453,7 @@ export const TOOL_DESCRIPTION =
   'action "ci-fix" (check, normalised: trimmed, lower-cased, inner spaces collapsed) counts a fix push for a failing check before it is made: { check (normalised), pushes, left }; the fourth is refused and flags the run. ' +
   '"save": true writes a discovered profile as .pr-pipeline.json (left untracked), refused when a profile file exists. ' +
   'A review, acceptance or proof set to done records the commit it judged: "sha", else the PR head, else HEAD. ' +
-  'action "close" closes the run. action "status" returns the run with each stage cut to status, verdict, flags and counts, plus "stale" when commits landed after the AI review; "detail": "full" returns it whole. ' +
+  'action "close" closes the run. action "status" returns the run with each stage cut to status, verdict, flags and counts, plus "stale" when commits landed after the AI review and "until" when the run stops before proof; "detail": "full" returns it whole. ' +
   'Only "start" creates a run; a PR followed without one (prOnly) takes "status", "pr", "pr-reply", "pr-resolve" and "close" until "start" turns it into a run. ' +
   'Every other action needs a run, and "proof" cannot be done while another stage is pending or running. ' +
   'A "stage" call also takes "criteria" [{criterion, met, evidence?}] and "links" [{label, href}], applied as that many criterion and link calls. ' +
@@ -1442,6 +1485,8 @@ export const INPUT_SCHEMA = {
     title: { type: 'string', description: 'start: the run title; pr-create: the PR title' },
     prUrl: { type: 'string' },
     replace: { type: 'boolean', description: 'start: drop another ticket\'s unfinished run on this branch' },
+    until: { type: 'string', enum: STAGES.map(stage => stage.id), description: 'start: the last stage this run does' },
+    ambition: { type: 'string', enum: [...AMBITIONS], description: 'start: minimal or open for this run' },
     tier: { type: 'string', enum: [...TIERS], description: 'Difficulty tier from triage' },
     risk: { type: 'string', enum: [...RISKS], description: 'Merge risk verdict' },
     stage: { type: 'string', enum: STAGES.map(stage => stage.id), description: 'stage, link, unlink; comment: where the link goes, default the current stage' },
@@ -1510,6 +1555,8 @@ export const INPUT_SCHEMA = {
         review_effort: { type: 'string', enum: [...EFFORTS] },
         tracker: { type: 'string', enum: ['auto', 'jira', 'github', 'linear', 'text'] },
         merge_method: { type: 'string', enum: ['squash', 'merge', 'rebase'] },
+        until: { type: 'string', enum: ['profile', ...STAGES.map(stage => stage.id)] },
+        ambition: { type: 'string', enum: ['profile', ...AMBITIONS] },
       },
     },
   },

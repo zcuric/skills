@@ -98,6 +98,14 @@ test('pr-create opens the PR on the run base with the body file, adds the type a
   expect(ran(calls, 'gh', 'pr', 'create')).toHaveLength(1)
 })
 
+test('pr-create is refused on a run that stops at implement', async ($, on) => {
+  const { calls } = await setup($, on, [CREATED], { [`${DIR}/pr-body.md`]: 'Body' }, { until: 'implement' })
+  expect((await call($, { action: 'pr-create', title: 'Fix', type: 'bug' })).deny).toBe(
+    'pr-pipeline: pr-create is past this run\'s until ("implement"). To carry on, call start for the same ticket with until: "pr" or later.',
+  )
+  expect(ran(calls, 'gh', 'pr', 'create')).toEqual([])
+})
+
 test('pr-create refuses a mention, a body file outside the criteria dir, and passes a gh failure through', async ($, on) => {
   const failing = { isOn: false }
   const { calls } = await setup($, on, [

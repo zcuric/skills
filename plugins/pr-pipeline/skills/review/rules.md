@@ -1,6 +1,6 @@
 # Rules lane
 
-The reviewer hunts defects and is told to leave the repo's written rules alone. This lane does the other half: a cheap read-only agent holds every added line against the rule files.
+A cheap read-only agent holds every added line against the rule files.
 
 ## When it runs
 

@@ -240,6 +240,61 @@ test('a different ticket is refused on a branch with an unfinished run, unless i
   expect(run.stages.every((stage: { status: string }) => stage.status === 'pending')).toBe(true)
 })
 
+test('start stores until and ambition on the run, raises until on the same ticket keeping the stages, and refuses an unknown one', async ($, on) => {
+  boot(on)
+  mock.store(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-30', until: 'implement', ambition: 'open' })
+  expect(await status($, 'feature/stop')).toMatchObject({ until: 'implement', ambition: 'open' })
+  await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/stop', stage: 'enhance', status: 'done' })
+
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-30', until: 'proof' })
+  const raised = await status($, 'feature/stop')
+  expect(raised.until).toBeUndefined()
+  expect(raised.ambition).toBe('open')
+  expect(raised.stages[0]).toMatchObject({ id: 'enhance', status: 'done' })
+
+  expect((await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-30', until: 'merge' })).deny)
+    .toBe('pr-pipeline: "until" must be one of enhance, implement, pr, review, address, verify, acceptance, risk, proof.')
+  expect((await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-30', ambition: 'huge' })).deny)
+    .toBe('pr-pipeline: "ambition" must be one of minimal, open.')
+})
+
+test('a stage past the run\'s until cannot start, the until stage can, and once it is done another ticket needs no replace', async ($, on) => {
+  boot(on)
+  mock.store(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-31', until: 'implement' })
+  expect((await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/stop', stage: 'implement', status: 'running' })).deny).toBeUndefined()
+  expect((await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/stop', stage: 'pr', status: 'running' })).deny).toBe(
+    'pr-pipeline: stage "pr" is past this run\'s until ("implement"). To carry on, call start for the same ticket with until: "pr" or later.',
+  )
+  expect((await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/stop', stage: 'pr', status: 'skipped' })).deny).toBeUndefined()
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-31', until: 'pr' })
+  expect((await $.tool.call({ tool: TOOL, action: 'review-post', branch: 'feature/stop', verdict: 'lgtm', score: 5, confidence: 90 })).deny).toBe(
+    'pr-pipeline: review-post is past this run\'s until ("pr"). To carry on, call start for the same ticket with until: "review" or later.',
+  )
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-31', until: 'implement' })
+
+  expect((await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-32' })).deny).toMatch(/has an unfinished run for HWEPD-31/)
+  await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/stop', stage: 'implement', status: 'done' })
+  expect((await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/stop', ticket: 'HWEPD-32' })).deny).toBeUndefined()
+  expect((await status($, 'feature/stop')).ticket).toBe('HWEPD-32')
+})
+
+test('a new run for a ticket open on another branch points at that branch, and one for another ticket does not', async ($, on) => {
+  boot(on)
+  mock.store(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/first', ticket: 'HWEPD-33', until: 'implement' })
+  await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/first', stage: 'enhance', status: 'done' })
+  await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/first', stage: 'implement', status: 'done' })
+  expect(String((await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/second', ticket: 'hwepd-33' })).result)).toContain(
+    ' An open run for this ticket is on branch "feature/first" (stopped after implement): to carry it on, check that branch out and call start there.',
+  )
+  expect(String((await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/third', ticket: 'HWEPD-34' })).result)).not.toContain('An open run')
+})
+
 test('a different ticket starts fresh over a closed run, and on the base branch', async ($, on) => {
   boot(on)
   mock.store(on)

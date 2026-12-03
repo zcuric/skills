@@ -1,8 +1,8 @@
 # Definition gate
 
-A ticket can be clear enough to classify and still not say what to build. A run that builds from it ends with a confident PR for the wrong thing, and the spec check catches that only when the person reading it already knows what was meant. The gate runs inside stage 1, after the ticket and the code around it are read and before the spec is drafted. It decides whether the ticket is defined, and when it is not, it does the exploring a product owner or a designer would have done, cheaply, before any code is written.
+A ticket can be clear enough to classify and still not say what to build. The gate runs inside stage 1, after the ticket and the code around it are read and before the spec is drafted. It decides whether the ticket is defined, and when it is not, it does the exploring a product owner or a designer would have done, cheaply, before any code is written.
 
-A defined ticket costs nothing here: no agent, no file, no question. Most tickets are defined.
+A defined ticket costs nothing here: no agent, no file, no question.
 
 ## The signals
 

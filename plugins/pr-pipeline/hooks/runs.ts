@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Color as EngineColor, EngineInterface, PluginOptions } from 'claude-code'
 
 import type {
+  Ambition,
   Backend,
   CwdLook,
   Effort,
@@ -52,6 +53,7 @@ export const TRACKERS: readonly Tracker[] = ['jira', 'github', 'linear', 'text',
 export const TRACKER_SETTINGS: ReadonlyArray<Tracker | 'auto'> = ['auto', 'jira', 'github', 'linear', 'text']
 export const MERGE_METHODS: readonly MergeMethod[] = ['squash', 'merge', 'rebase']
 export const CLAUDE_MODELS = ['opus', 'sonnet', 'haiku', 'fable'] as const
+export const AMBITIONS: readonly Ambition[] = ['minimal', 'open']
 
 const DAY_MS = 86_400_000
 const HARNESS_TTL_MS = 10 * 60_000
@@ -87,6 +89,16 @@ const repoOfKey = (key: string): string | undefined => {
 const freshStage = (id: StageId): Stage => ({ id, status: 'pending', did: [], flags: [], notes: [], criteria: [], links: [] })
 
 export const isStageId = (value: unknown): value is StageId => STAGES.some(stage => stage.id === value)
+
+const isAmbition = (value: unknown): value is Ambition => AMBITIONS.includes(value as Ambition)
+
+/** A run's until and ambition: the run's own, else the person's setting unless `profile`, else the profile's (the run's last read when none is given), else the default. */
+export const runModes = (
+  run: PipelineRun, options: PipelineOptions, profile: { until?: unknown; ambition?: unknown } = { until: run.profileUntil },
+): { until: StageId; ambition: Ambition } => ({
+  until: [run.until, options.until, profile.until].find(isStageId) ?? 'proof',
+  ambition: [run.ambition, options.ambition, profile.ambition].find(isAmbition) ?? 'minimal',
+})
 
 export const stageLabel = (id: StageId): string => STAGES.find(stage => stage.id === id)?.label ?? id
 
@@ -598,6 +610,8 @@ export const pipelineOptions = (raw: PluginOptions | Partial<PipelineOptions>): 
   review_effort: pickOption(raw.review_effort, EFFORTS, 'low'),
   tracker: pickOption(raw.tracker, TRACKER_SETTINGS, 'auto'),
   merge_method: pickOption(raw.merge_method, MERGE_METHODS, 'squash'),
+  until: pickOption(raw.until, ['profile', ...STAGES.map(stage => stage.id)], 'profile'),
+  ambition: pickOption(raw.ambition, ['profile', ...AMBITIONS], 'profile'),
 })
 
 const SETTINGS_STORE_KEY = 'settings'

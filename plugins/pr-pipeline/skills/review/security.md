@@ -1,6 +1,6 @@
 # Security lane
 
-The review's second agent. It looks only at the security surface of the diff and at what that surface reaches: this repo, the sibling systems, the third parties. It runs for every class, standalone too, in its own fresh agent, in parallel with the main reviewer, and its findings join the one posted review. Seven steps, in order.
+It looks only at the security surface of the diff and at what that surface reaches: this repo, the sibling systems, the third parties. It runs for every class, standalone too, in its own fresh agent, in parallel with the main reviewer, and its findings join the one posted review. Seven steps, in order.
 
 ## 1. Depth
 
@@ -52,7 +52,7 @@ CLI backends and a `securityAgent` override read one file. Build `<criteriaDir>/
 
 ## 3. Dispatch
 
-In the same message as the main reviewer, so the two run in parallel:
+In the same message as the main reviewer:
 
 | Backend | How it runs | Model and effort |
 | --- | --- | --- |

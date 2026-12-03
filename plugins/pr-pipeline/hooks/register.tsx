@@ -388,7 +388,7 @@ export const register: Register = (on, rawOptions) => {
     await $.ui.open({ id: PANE, title: 'PR pipeline', focus: true })
     // The engine refuses prompt.submit inside a command.run hook: the submit goes out once the command has answered.
     $.clock.after(1, () => void $.prompt.submit({ text: ticket.prompt }).catch(err => $.ui.toast(String(err))))
-    return { text: `Pipeline started for ${ticket.ticket}.` }
+    return { text: ticket.ticket === '' ? 'PR pipeline pane opened.' : `Pipeline started for ${ticket.ticket}.` }
   })
 
   on('tool.call', { tool: TOOL }, async ($, e) => handleTool($, e as unknown as PipelineToolInput, await liveOptions($, options)))
@@ -415,7 +415,9 @@ export const register: Register = (on, rawOptions) => {
       await ledgerAgent($, { agentId: e.agentId, durationMs: e.durationMs, ...(e.usage !== undefined ? { usage: e.usage } : {}) }).catch(() => undefined)
       return next(e)
     }
-    void ledgerConductor($, { durationMs: e.durationMs, ...(e.usage !== undefined ? { usage: e.usage } : {}) }).catch(() => undefined)
+    void liveOptions($, options)
+      .then(live => ledgerConductor($, { durationMs: e.durationMs, ...(e.usage !== undefined ? { usage: e.usage } : {}) }, live))
+      .catch(() => undefined)
     void refreshIfStale($).catch(err => $.ui.toast(String(err)))
     void lookAtCwd($, false).catch(err => $.ui.toast(String(err)))
     return next(e)

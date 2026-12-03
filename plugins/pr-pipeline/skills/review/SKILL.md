@@ -25,7 +25,7 @@ The answer is `{ context, base, files, rules, round, diffBytes, diffLines, missi
 
 - `context` is the path of `<criteriaDir>/review-context.md`, the one file every reviewer, the rules lane and the security lane start from. Its sections: Pull request (branch, base SHA, title, body), Acceptance criteria, Settled in the spec (the spec's Stays as it is and Decisions), Changed files, Rule files, Findings already posted (`path:line · title · open|resolved`).
 - `base` is the base SHA (`$BASE` below): the merge base, or `<sha>` in delta mode.
-- `rules` lists the rule copies under `<criteriaDir>/rules/`, taken from the base and never from the branch: the profile's `rules` and threat model, the files a rules index maps the changed paths to, and every `REVIEW.md` at the root or above a changed file. A rule file the PR changes is marked `· changed in this PR` in the context file, so the reviewer judges that change as code, not as a rule. An empty list means no rules lane.
+- `rules` lists the rule copies under `<criteriaDir>/rules/`, taken from the base and never from the branch: the profile's `rules` and threat model, the files a rules index maps the changed paths to, and every `REVIEW.md` at the root or above a changed file. A rule file the PR changes is marked `· changed in this PR` in the context file. An empty list means no rules lane.
 - `round` feeds the round cap; `files` is the count of changed files; `diffBytes` and `diffLines` size the diff.
 - `missing` names what the tool could not get. `acceptance.md`: find the ticket from the PR body's link line, fetch it through its tracker, write the criteria to `<criteriaDir>/acceptance.md` (with no ticket, the PR body's stated intent, every criterion marked `(derived)`), and call `review-prepare` again. `rule <path> not at <baseRef>`: not a rule, nothing to do. Anything else (`PR title and body`, `changed files`, `merge-base with <ref>`, `review threads: …`): record it as a `flag` on the stage and go on; the agents work from the checkout.
 
@@ -33,7 +33,7 @@ Standalone with no pipeline run for the branch, the tool refuses `review-prepare
 
 ## The prompt
 
-**claude.** The agents carry their own rules, so a prompt is a pointer and nothing is copied through this session:
+**claude.** A prompt is a pointer; nothing is copied through this session:
 
 ```markdown
 Read `<criteriaDir>/review-context.md` first, in full: the pull request, the acceptance criteria, the changed files, the rule files and the findings already posted. Base SHA: `<base>`. Ambition: `<ambition>`. The diff is `git diff <base>...HEAD`.
@@ -103,7 +103,7 @@ After the votes, compute the verdict again from what survived, with the confiden
 Post a line comment only when all of these hold:
 
 - Its confidence after verification is 60 or more.
-- It is a defect: wrong behaviour, data exposure or loss, a broken contract, a test that cannot fail, a `medium` breach of a written repo rule (`rules.md`), or code no criterion needs (`lens: "smaller"`, always `low` whatever the reviewer gave). Style, naming, comment length and "consider" are not posted.
+- It is a defect: wrong behaviour, data exposure or loss, a broken contract, a test that cannot fail, a `medium` breach of a written repo rule (`rules.md`), or code no criterion needs or more machinery than it needs (`lens: "smaller"`, always `low` whatever the reviewer gave). Style, naming, comment length and "consider" are not posted.
 - The ticket, the criteria, the spec or the PR body does not already answer it. An open question goes in the body as one `Question:` line.
 - It is the only thread for its root cause. A security-lane duplicate merges into it silently, and the other places of a repeated defect go on its `Also at` line, never in threads of their own.
 - It was not posted in an earlier round. A finding still open from before is left to its existing thread.

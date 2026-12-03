@@ -25,6 +25,8 @@ export type Tracker = 'jira' | 'github' | 'linear' | 'text' | 'pr'
 
 export type MergeMethod = 'squash' | 'merge' | 'rebase'
 
+export type Ambition = 'minimal' | 'open'
+
 export type StageModel = { backend: Backend; model?: string; effort?: Effort }
 
 export type StageLink = { label: string; href: string }
@@ -169,6 +171,12 @@ export type PipelineRun = {
   guardedAtStart?: string[]
   /** The base ref the last profile read resolved; the push ledger line measures the branch against it */
   baseRef?: string
+  /** This run's last stage, given on start; it beats the plugin setting and the profile */
+  until?: StageId
+  /** This run's ambition, given on start; it beats the plugin setting and the profile */
+  ambition?: Ambition
+  /** The repo profile's until as the last profile read found it; the stop falls back to it */
+  profileUntil?: StageId
   /** Guarded paths a person allowed through guard-allow; "*" allows an unknown guard */
   guardAllowed?: string[]
   /** Fix pushes recorded through ci-fix, by normalised check name */
@@ -211,6 +219,9 @@ export type PipelineOptions = {
   review_effort: Effort
   tracker: Tracker | 'auto'
   merge_method: MergeMethod
+  /** The last stage a run does; `profile` follows the repo's `.pr-pipeline.json` */
+  until: StageId | 'profile'
+  ambition: Ambition | 'profile'
 }
 
 export type PipelineSettingsPatch = Partial<PipelineOptions>
@@ -292,7 +303,9 @@ export type RepoProfile = {
   linkLine: string
   prBody: 'visual-pr' | 'plain'
   /** `minimal` asks every stage for the smallest change that meets the criteria; `open` leaves the size to the run */
-  ambition: 'minimal' | 'open'
+  ambition: Ambition
+  /** The last stage a run does; `proof` runs the whole pipeline */
+  until: StageId
   labels: ProfileLabels
   lint: string
   test: string
@@ -318,6 +331,10 @@ export type PipelineToolInput = {
   ticket?: string
   /** start: drop another ticket's unfinished run on the same branch */
   replace?: boolean
+  /** start: this run's last stage */
+  until?: StageId
+  /** start: this run's ambition */
+  ambition?: Ambition
   ticketUrl?: string
   tracker?: Tracker
   title?: string

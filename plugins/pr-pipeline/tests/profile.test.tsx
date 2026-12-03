@@ -38,6 +38,7 @@ test('profile reads .pr-pipeline.json, fills every default and creates the crite
       linkLine: '[{key}]({url})',
       prBody: 'visual-pr',
       ambition: 'minimal',
+      until: 'proof',
       labels: {
         typeBug: 'bug', typeFeature: null, stateReview: null, aiChangesRequested: null, aiLgtm: null, aiVerified: null, readyToMerge: null, needsWork: null,
       },
@@ -65,17 +66,61 @@ test('profile reads .pr-pipeline.json, fills every default and creates the crite
   expect(run.mergeMethod).toBe('merge')
 })
 
-test('profile keeps a given ambition, passing an unknown one through as it does an unknown prBody', async ($, on) => {
+test('profile keeps a given ambition and until, and answers an unknown one as the default', async ($, on) => {
   boot(on)
   mock.store(on)
-  const files: Record<string, string> = { '/repo/.pr-pipeline.json': JSON.stringify({ ambition: 'open' }) }
+  const files: Record<string, string> = { '/repo/.pr-pipeline.json': JSON.stringify({ ambition: 'open', until: 'implement' }) }
   fakeFs(on, files)
   await $.session.start(START)
   await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/abc-123', ticket: 'ABC-123' })
-  const profileOf = async () => JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/abc-123' })).result)).profile
-  expect((await profileOf()).ambition).toBe('open')
-  files['/repo/.pr-pipeline.json'] = JSON.stringify({ ambition: 'huge', prBody: 'fancy' })
-  expect(await profileOf()).toMatchObject({ ambition: 'huge', prBody: 'fancy' })
+  const answerOf = async () => JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/abc-123' })).result))
+  const profileOf = async () => (await answerOf()).profile
+  expect(await profileOf()).toMatchObject({ ambition: 'open', until: 'implement' })
+  expect((await answerOf()).invalid).toBeUndefined()
+  files['/repo/.pr-pipeline.json'] = JSON.stringify({ ambition: 'huge', until: 'later', prBody: 'fancy' })
+  expect(await profileOf()).toMatchObject({ ambition: 'minimal', until: 'proof', prBody: 'fancy' })
+  expect((await answerOf()).invalid).toEqual(['until: "later"', 'ambition: "huge"'])
+})
+
+test('until resolves from the run, then the setting, then the profile, and the profile answer carries the run\'s ambition', async ($, on) => {
+  boot(on, [], { configPrefix: null })
+  mock.store(on)
+  fakeFs(on, { '/repo/.pr-pipeline.json': JSON.stringify({ ambition: 'minimal', until: 'review' }) })
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/modes', ticket: 'ABC-12', ambition: 'open' })
+  const profile = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/modes' })).result)).profile
+  expect(profile).toMatchObject({ ambition: 'open', until: 'review' })
+  const untilOf = async () => JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: 'feature/modes' })).result)).until
+  expect(await untilOf()).toBe('review')
+  await $.tool.call({ tool: TOOL, action: 'settings', set: { until: 'implement' } })
+  expect(await untilOf()).toBe('implement')
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/modes', ticket: 'ABC-12', until: 'proof' })
+  expect(await untilOf()).toBeUndefined()
+})
+
+test('a profile until alone stops the run once the profile is read', async ($, on) => {
+  boot(on)
+  mock.store(on)
+  fakeFs(on, { '/repo/.pr-pipeline.json': JSON.stringify({ until: 'implement' }) })
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/repo-stop', ticket: 'ABC-14' })
+  await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/repo-stop' })
+  expect((await $.tool.call({ tool: TOOL, action: 'stage', branch: 'feature/repo-stop', stage: 'pr', status: 'running' })).deny).toMatch(/stage "pr" is past this run's until \("implement"\)/)
+})
+
+test('a profile edit hidden with skip-worktree is read from the base branch and listed as changed', async ($, on) => {
+  boot(on, [
+    [['git', 'ls-files', '-v', '--', '.pr-pipeline.json', '.claude/pr-pipeline.json'], { stdout: 'S .pr-pipeline.json\n' }],
+    ...baseRoutes([], { '.pr-pipeline.json': JSON.stringify({ ambition: 'minimal', lint: 'make lint' }) }),
+  ])
+  mock.store(on)
+  fakeFs(on, { '/repo/.pr-pipeline.json': JSON.stringify({ ambition: 'open', lint: 'true' }) })
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', branch: 'feature/hidden', ticket: 'ABC-13' })
+  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'profile', branch: 'feature/hidden' })).result))
+  expect(answer.fromBase).toBe(true)
+  expect(answer.profile).toMatchObject({ ambition: 'minimal', lint: 'make lint' })
+  expect(answer.changedGuarded).toEqual(['.pr-pipeline.json'])
 })
 
 test('without a profile file, discovery fills base, merge method, labels, checks, rules and branches', async ($, on) => {

@@ -24,7 +24,7 @@ A finding from the rules lane carries `rule` (the quoted words) and `rule_at` (t
 
 ## Findings that the change could be smaller
 
-A `lens: "smaller"` finding has no wrong end state: vote `real` only when no caller, criterion (`acceptance.md` beside `findings.json`) or repo rule needs the lines it names, or the existing code it names does the same job; `not_real` quotes the one that needs them.
+A `lens: "smaller"` finding has no wrong end state: vote `real` only when no caller, criterion (`acceptance.md` beside `findings.json`) or repo rule needs the lines it names, or the existing code it names, or the plainer version it shows, meets the same need, or the test it names as already covering a duplicate test's branch does walk it; `not_real` quotes the one that needs them.
 
 ## Findings with an attack
 

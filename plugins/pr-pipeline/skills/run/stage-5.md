@@ -6,7 +6,7 @@ Read the threads with `{ action: "pr", fresh: true, detail: "threads" }`: every 
 
 For each: fix it and commit; after the push, `{ action: "pr-reply", threadId, body, resolve: true }`. No AI thread stays open: each ends fixed, or resolved with a reason.
 
-- A fix is the smallest edit that closes the finding, whatever that edit needs. A finding that the change could be smaller is fixed by deleting what it names, or by using the code it points to.
+- A fix is the smallest edit that closes the finding, whatever that edit needs. A finding that the change could be smaller is fixed by deleting what it names, by using the code it points to, or by writing the plainer version it shows; a duplicate test by deleting the test it names. Never by adding.
 - A finding with an `Also at` line is fixed at every place it names.
 - A finding listed in `<criteriaDir>/security.json` is fixed with a test that fails without the fix: the finding's `attack` as a test, in which its actor is refused.
 - The reply body is `Fixed in <sha>.`, plus one sentence only when the fix differs from what the comment asked; no test names, no restating the diff.

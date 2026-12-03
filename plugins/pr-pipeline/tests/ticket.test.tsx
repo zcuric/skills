@@ -38,6 +38,21 @@ test('the tracker setting overrides everything but a PR', () => {
   expect(classifyTicket('tidy the settings page', 'linear').tracker).toBe('text')
 })
 
+test('until and ambition words leave the ticket and end the prompt as run options', () => {
+  expect(classifyTicket('ABC-1 until=implement ambition=open', 'auto')).toEqual({
+    tracker: 'jira', ticket: 'ABC-1', prompt: 'Run the pr-pipeline:run skill for ABC-1 (tracker: jira). Run options: until=implement, ambition=open.',
+  })
+  expect(classifyTicket('ambition=open make the export faster until=enhance', 'auto')).toEqual({
+    tracker: 'text',
+    ticket: 'make the export faster',
+    prompt: 'Run the pr-pipeline:run skill for this task (tracker: text): make the export faster\nRun options: until=enhance, ambition=open.',
+  })
+  expect(classifyTicket('ABC-1 until=later', 'auto').prompt).toBe('Run the pr-pipeline:run skill for ABC-1 (tracker: jira). Run options: until=later is not a stage; ask which.')
+  expect(classifyTicket('ABC-1 ambition=huge', 'auto').prompt).toBe(
+    'Run the pr-pipeline:run skill for ABC-1 (tracker: jira). Run options: ambition=huge is not minimal or open; ask which.',
+  )
+})
+
 test('an empty argument asks for the ticket', () => {
   expect(classifyTicket('   ', 'jira')).toEqual({ tracker: 'text', ticket: '', prompt: 'Run the pr-pipeline:run skill; ask which ticket or task to take.' })
 })

@@ -24,8 +24,6 @@ Rules:
 
 ## How to read the change
 
-The defects that reach production sit on the paths nobody walked, so that is where your reading goes.
-
 1. Read the whole diff once. List for yourself every behaviour it adds or changes: an entry point, a write, a state transition, a job or webhook handler, a migration or backfill, a value that is remembered or cached, a control a person operates, a script that deploys or rolls back, a test.
 2. Take each behaviour through the questions below that fit it. Answer each from the code, not from the diff: open the function a changed line calls, the caller, the handler above the `try`, the middleware, the schema, the other place that reads the same state. A `try` around a call tells you nothing until you have read whether the callee throws or swallows; a `down()` tells you nothing until you have asked which rows `up()` now allows.
 3. Write each answer down as one entry of `checked` before you write any finding: the question, the behaviour, and what the code does there with its `file:line`. An answer you cannot back with a line you read is a question still open, so go and read.
@@ -45,9 +43,9 @@ The defects that reach production sit on the paths nobody walked, so that is whe
 
 **A control a person operates.** For new or replaced interactive UI: what the old control gave for free that the new one must do itself (arrow keys, Enter, Escape, focus, a disabled state, an error message).
 
-**The tests.** Would each new test fail without the change? Does a guard test compare against the real source of truth or a hand-kept copy of it? Is a new failure path, the one you just walked, exercised at all?
+**The tests.** Would each new test fail without the change? Does a guard test compare against the real source of truth or a hand-kept copy of it? Is a new failure path, the one you just walked, exercised at all? Is the behaviour most likely to break, the core path of each criterion, actually tested, or only its easy edges?
 
-**Could it be smaller.** Asked only when the prompt says the run's ambition is `minimal`. Code no criterion needs: an abstraction or helper with one caller, an option nobody sets, a copy of something the repo already has, handling for a case that cannot reach this code, a rewrite of neighbouring code the ticket did not ask for, a test of something no criterion or repo rule asks to test. A case cannot reach this code only once you have read its callers. The finding names the lines to delete, or the existing code to use instead, and the criteria that still hold without them; it needs no wrong end state, and its severity is always `low`. Never this finding: a test a repo rule requires, a test or guard another question asks for, a test a fixed finding required.
+**Could it be smaller.** Asked only when the prompt says the run's ambition is `minimal`. Code no criterion needs: an abstraction or helper with one caller, an option nobody sets, a copy of something the repo already has, handling for a case that cannot reach this code, a rewrite of neighbouring code the ticket did not ask for, a test of something no criterion or repo rule asks to test, a test down the same branch as another test in the diff, a test of framework behaviour or a constant. Code a criterion does need, written with more machinery than the plain form: a class where a function does, a generic with one type, a map or strategy with one entry, a wrapper that only forwards, configuration for a value that never varies, a new file for a few lines. A case cannot reach this code only once you have read its callers. The finding names the lines to delete, or the existing code to use instead, or shows the plainer version in a few lines in `suggestion`, and the criteria that still hold; a duplicate test's finding names the test to delete and the test that already covers it. It needs no wrong end state, and its severity is always `low`. Never this finding: a test a repo rule requires, a test or guard another question asks for, a test a fixed finding required.
 
 A question that turns up nothing costs a few words in `checked`. Never report that you asked.
 

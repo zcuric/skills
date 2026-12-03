@@ -20,6 +20,7 @@ import {
   syncPrompt,
 } from './pr'
 import {
+  AMBITIONS,
   BACKENDS,
   CLAUDE_MODELS,
   EFFORTS,
@@ -433,6 +434,7 @@ type SettingsScope = { els: Els; live: PipelineOptions; shown: PipelineOptions; 
 const PENDING_MS = 60_000
 const PILL_NAME: Record<keyof PipelineOptions, string> = {
   reviewer: 'reviewer', review_model: 'model', review_command: 'command', review_effort: 'effort', tracker: 'tracker', merge_method: 'merge',
+  until: 'until', ambition: 'ambition',
 }
 
 function pick($: EngineInterface, live: PipelineOptions, field: keyof PipelineOptions, value: string): () => void {
@@ -584,6 +586,12 @@ function pullRequestCard($: EngineInterface, scope: SettingsScope, run: Pipeline
   return card(els, 'settings:pr', [
     settingBlock(els, 'settings:tracker', 'Tracker', 'Where tickets live. auto works it out from the ticket.', [optionPills($, scope, 'tracker', TRACKER_SETTINGS)]),
     settingBlock(els, 'settings:merge', 'Merge', 'What the Merge button does.', [optionPills($, scope, 'merge_method', MERGE_METHODS), override]),
+    settingBlock(els, 'settings:until', 'Stop after', 'The last stage a run does. profile follows the repo.', [
+      optionPills($, scope, 'until', ['profile', ...STAGES.map(stage => stage.id)]),
+    ]),
+    settingBlock(els, 'settings:ambition', 'Ambition', 'minimal builds the smallest change. profile follows the repo.', [
+      optionPills($, scope, 'ambition', ['profile', ...AMBITIONS]),
+    ]),
   ], { title: 'Pull request' })
 }
 

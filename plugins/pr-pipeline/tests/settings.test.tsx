@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { pipelineOptions } from '../hooks/runs'
 import { boot, fakeFs, PANE, START, TOOL } from './kit'
 
 type Mounted = { find: (query: { type?: string; key?: string; text?: string | RegExp }) => Promise<unknown> }
@@ -18,6 +19,12 @@ test('settings returns the review options and the tools found', async ($, on) =>
   expect(settings.harnesses).toMatchObject({ gh: '/opt/homebrew/bin/gh', codex: null, opencode: null })
   expect(settings.claudeModels).toContain('opus')
   expect(settings.efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+})
+
+test('until and ambition default to profile, and an unknown value falls back to it', () => {
+  expect(pipelineOptions({})).toMatchObject({ until: 'profile', ambition: 'profile' })
+  expect(pipelineOptions({ until: 'implement', ambition: 'open' })).toMatchObject({ until: 'implement', ambition: 'open' })
+  expect(pipelineOptions({ until: 'merge', ambition: 'huge' })).toMatchObject({ until: 'profile', ambition: 'profile' })
 })
 
 test('settings writes valid fields to config and skips invalid ones', async ($, on) => {
