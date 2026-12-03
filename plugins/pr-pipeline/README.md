@@ -66,7 +66,7 @@ Four things keep a run honest and quick:
 
 ### When e2e is skipped
 
-Not every change needs the running app. Before stage 6 starts, the pipeline checks the repo's `e2ePolicy`, then the changed files and the acceptance criteria. It skips e2e only when every changed file is copy, style, docs, config, CI or a dependency manifest and no criterion needs the running stack; otherwise it runs. The reason shows on the stage row in the pane (`Skipped: <reason>`) and in the e2e slot of the PR's status strip (`e2e: skipped · <reason>`). To force e2e, set `"e2ePolicy": "always"` in the repo profile, or say "run e2e" in your answer to the start question.
+Not every change needs the running app. Before stage 6 starts, the pipeline checks the repo's `e2ePolicy`, then the changed files and the acceptance criteria. It skips e2e when there is nothing to drive (no e2e skill and no `.claude/launch.json`), or when every changed file is copy, style, docs, config, CI or a dependency manifest and no criterion needs the running stack; otherwise it runs. The reason shows on the stage row in the pane (`Skipped: <reason>`) and in the e2e slot of the PR's status strip (`e2e: skipped · <reason>`). To force e2e, set `"e2ePolicy": "always"` in the repo profile, or say "run e2e" in your answer to the start question; with nothing to drive it still skips, flagged `e2e required by policy, nothing to drive`.
 
 ### Tickets that are not defined yet
 
@@ -217,25 +217,25 @@ All in `/config` under `pr-pipeline`. `⚙ Settings` at the top of the pane open
 
 ## The pipeline tool
 
-The skills record and act through one tool, `mcp__pr-pipeline__pipeline`. Besides recording (`start`, `stage`, `link`, `status`, `batch`, `close`) and reading (`profile`, `settings`, `pr`), these actions do the PR work, so the conductor does not run `gh` by hand:
+The skills record and act through one tool, `mcp__pr-pipeline__pipeline`. Besides recording (`start`, `stage`, `link`, `status`, `batch`, `close`) and reading (`profile`, `settings`, `pr`), these actions do the PR work, so the conductor does not run `gh` by hand. `status` carries `stale` when the last PR fetch shows commits after the AI review. A path in `pr-create` or `comment` may start with `~/` when it resolves inside `<criteriaDir>`.
 
 | Action | What it does |
 | --- | --- |
 | `pr-create` | Opens the PR against the run's base from `<criteriaDir>/pr-body.md` and adds the type and review labels; never requests reviewers |
 | `review-prepare`, `review-post` | Gather the review context into one file; post the review, swap the AI label and close the review stage. A fourth AI review on a PR is refused; a retried post reuses the review already on the head (`reused`), and `downgraded` marks an event that fell back to a comment |
-| `labels` | Swaps the state label (`review`, `verified`, `ready`, `needsWork`). `ready` is refused unless the risk is low, every criterion is met (and one is recorded), the review is `lgtm` and of the current PR head, and e2e is done or skipped. A `null` profile label answers `skipped`, not an error |
-| `comment` | Posts a file under `<criteriaDir>` as a PR or GitHub-issue comment, with attachments, and links it |
+| `labels` | Swaps the state label (`review`, `verified`, `ready`, `needsWork`). `ready` is refused unless the risk is low, every criterion is met (and one is recorded), the review is `lgtm` and of the current PR head, e2e is done or skipped, and no flag asks for a human look (`Guarded change allowed`, `Guarded paths not checked`, `CI fix cap reached`). `added` lists only labels the PR did not already have. A later push of another commit swaps `ready` back to `review` (flag `Ready label removed: pushed after the proof`); when it cannot, the flag is `Ready label not removed: <error>` and the next push tries again. A `null` profile label answers `skipped`, not an error |
+| `comment` | Posts a file under `<criteriaDir>` as a PR or GitHub-issue comment, with attachments, and links it; `attached` echoes the `attach` paths as given once uploaded; `attachSkipped` says why none went up and `skippedPaths` lists them |
 | `pr-reply`, `pr-resolve` | Answer and resolve review threads |
 | `sync` | Merges the base into the branch (never a rebase); the push stays a plain `git push` |
-| `ci-fix` | Counts fix pushes per failing check and refuses a fourth |
-| `guard-allow` | Allows a guarded path the ticket asks for. Without it, a `git push` from a branch with an open run is refused while it carries a new guarded change |
+| `ci-fix` | Counts fix pushes per failing check and refuses a fourth; `check` comes back trimmed, lower-cased, inner spaces collapsed |
+| `guard-allow` | Allows a guarded path the ticket asks for. Without it, a `git push` from a branch with an open run, stage 9 done or not, is refused while it carries a new guarded change, or when a command other than `cd` comes before it in the same Bash call |
 | `ledger` | Summarises the run ledger (below) |
 
 Every PR body, comment, review and reply is refused when it holds an `@login` or `@org/team` outside backticks; write `@scope/package` in backticks.
 
 ### Run ledger
 
-Each run appends one JSON line per event to `<criteriaDir>/ledger.jsonl`: stage status changes with attempt, model and duration, reviews with verdict and score, pushes, CI fix pushes, guard allowances, base syncs, finished subagents with their token use and `estimatedCostUsd` where the host exposes it, and review threads a person opened after an AI review (what the review missed). `{ action: "ledger" }` answers the totals, counting distinct agents beside their turns; the file is for comparing runs.
+Each run appends one JSON line per event to `<criteriaDir>/ledger.jsonl`: stage status changes with attempt, model and duration, reviews with verdict and score, pushes (until the run is closed), CI fix pushes, guard allowances, base syncs, label changes (`labels`, with `auto: true` on the swap back to `review` after a push), posted comments (`comment`), finished subagents with their token use and `estimatedCostUsd` where the host exposes it, the conductor's own turns until the proof is done (`conductor`), and review threads a person opened after an AI review (what the review missed). `{ action: "ledger" }` answers the totals, counting distinct agents beside their turns, with `comments`, `labels` (the states in order) and `conductor` (`turns`, `durationMs` and the token totals); the file is for comparing runs.
 
 ## Repo profile
 

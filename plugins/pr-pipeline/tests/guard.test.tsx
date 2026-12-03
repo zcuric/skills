@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { pushDirs } from '../hooks/push'
+import { pushDirs, pushes } from '../hooks/push'
 import { boot, fakeBash, fakeFs, isPrLookup, ledgerOf, ran, START, TOOL } from './kit'
 import type { Route } from './kit'
 
@@ -46,6 +46,27 @@ test('a push that adds a guarded file to a run is refused until guard-allow name
   expect(pushed).toEqual(['cd /repo && git push origin HEAD'])
 })
 
+test('a run whose proof is done still guards pushes until it is closed', async ($, on) => {
+  const changed = ['app/Order.php']
+  boot(on, baseRoutes(changed))
+  mock.store(on)
+  fakeFs(on, {})
+  const pushed = fakeBash(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', ticket: 'ABC-1' })
+  await $.tool.call({ tool: TOOL, action: 'profile' })
+  expect((await $.tool.call({ tool: TOOL, action: 'batch', calls: [
+    ...['enhance', 'implement', 'pr', 'review', 'address', 'verify', 'acceptance', 'risk'].map(stage => ({ action: 'stage', stage, status: 'skipped' })),
+    { action: 'stage', stage: 'proof', status: 'done' },
+  ] })).result).toMatch(/"ran":9/)
+
+  changed.push('CLAUDE.md')
+  expect((await $.tool.call({ tool: 'Bash', command: 'git push' })).deny).toMatch(/^pr-pipeline: push refused: .*CLAUDE\.md/)
+  await $.tool.call({ tool: TOOL, action: 'close' })
+  expect((await $.tool.call({ tool: 'Bash', command: 'git push' })).deny).toBeUndefined()
+  expect(pushed).toEqual(['git push'])
+})
+
 test('a push with no run is untouched, and a run whose guard is unknown pushes only after guard-allow "*"', async ($, on) => {
   const { calls } = boot(on)
   mock.store(on)
@@ -87,13 +108,13 @@ test('ci-fix counts fix pushes per check and refuses the fourth, flagging the ca
   await $.tool.call({ tool: TOOL, action: 'start', ticket: 'ABC-4' })
 
   const answers = []
-  for (let push = 0; push < 3; push++) answers.push(JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'ci-fix', check: 'lint' })).result)))
-  expect(answers).toEqual([1, 2, 3].map(pushes => ({ check: 'lint', pushes, left: 3 - pushes })))
+  for (const check of [' Lint  Check', 'lint check', 'LINT CHECK']) answers.push(JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'ci-fix', check })).result)))
+  expect(answers).toEqual([1, 2, 3].map(pushes => ({ check: 'lint check', pushes, left: 3 - pushes })))
 
-  for (const check of ['lint', ' Lint  ']) {
-    expect((await $.tool.call({ tool: TOOL, action: 'ci-fix', check })).deny).toBe(`pr-pipeline: ${check.trim()} already had three fix pushes: stop; the flag is recorded.`)
+  for (const check of ['lint check', ' Lint  Check ']) {
+    expect((await $.tool.call({ tool: TOOL, action: 'ci-fix', check })).deny).toBe('pr-pipeline: lint check already had three fix pushes: stop; the flag is recorded.')
   }
-  expect(await flagsOf($)).toEqual(['CI fix cap reached: lint had three fix pushes'])
+  expect(await flagsOf($)).toEqual(['CI fix cap reached: lint check had three fix pushes'])
   expect(JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'ci-fix', check: 'tests' })).result))).toEqual({ check: 'tests', pushes: 1, left: 2 })
   expect((await $.tool.call({ tool: TOOL, action: 'ci-fix' })).deny).toBe('pr-pipeline: "ci-fix" needs "check", the failing check\'s name.')
 })
@@ -138,6 +159,61 @@ test('the push parser finds every push in a command and the checkout each runs i
   for (const [command, cwd, dirs] of PUSH_DIRS) expect([command, pushDirs(command, cwd, '/home/dev')]).toEqual([command, dirs])
 })
 
+const CHAINED: Array<[command: string, chained: boolean[]]> = [
+  ['git add x && git commit -m y && git push', [true]],
+  ['git commit -m "x"; git push', [true]],
+  ['git commit -m x\ngit push', [true]],
+  ['echo x | git push', [true]],
+  ['./release.sh && git push', [true]],
+  ['(git commit -m x) || git push', [true]],
+  ['git commit -m "unterminated && git push', [true]],
+  ['git push', [false]],
+  ['cd /wt && git push', [false]],
+  ['(cd /wt && git push)', [false]],
+  ['pushd /wt; git push', [false]],
+  ['FOO=1 git push', [false]],
+  ['FOO=1; git push', [false]],
+  ['git push 2>&1 | tail -3', [false]],
+  ['git push && gh pr view', [false]],
+  ['git push && git push', [false, true]],
+  ['git -C /wt push', [false]],
+  ['git commit -m x && git push --dry-run', []],
+]
+
+test('each push says whether another command runs before it in the line', () => {
+  for (const [command, chained] of CHAINED) expect([command, pushes(command, '/repo', '/home/dev').map(push => push.chained)]).toEqual([command, chained])
+})
+
+const CHAINED_REFUSAL = 'pr-pipeline: run "git push" in its own Bash call: the guard reads the branch before the command runs, so what the earlier commands in this line commit is not checked.'
+
+test('a push chained after another command from a live run\'s checkout is refused before it runs and ledgers nothing', async ($, on) => {
+  boot(on, baseRoutes(['app/Order.php']))
+  mock.store(on)
+  const files: Record<string, string> = {}
+  fakeFs(on, files)
+  const pushed = fakeBash(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'start', ticket: 'ABC-1' })
+  await $.tool.call({ tool: TOOL, action: 'profile' })
+
+  expect((await $.tool.call({ tool: 'Bash', command: 'git add x && git commit -m y && git push' })).deny).toBe(CHAINED_REFUSAL)
+  expect((await $.tool.call({ tool: 'Bash', command: 'git commit -m y; git -C /repo push' })).deny).toBe(CHAINED_REFUSAL)
+  expect(pushed).toEqual([])
+  expect(ledgerOf(files, '/home/dev/.claude/pipeline/o-r/ABC-1').filter(line => line.event === 'push')).toEqual([])
+  expect((await $.tool.call({ tool: 'Bash', command: 'cd /repo && git push 2>&1 | tail -3' })).deny).toBeUndefined()
+  expect(pushed).toEqual(['cd /repo && git push 2>&1 | tail -3'])
+})
+
+test('a chained push from a checkout with no live run is let through', async ($, on) => {
+  boot(on)
+  mock.store(on)
+  fakeFs(on, {})
+  const pushed = fakeBash(on)
+  await $.session.start(START)
+  expect((await $.tool.call({ tool: 'Bash', command: 'git commit -m y && git push' })).deny).toBeUndefined()
+  expect(pushed).toEqual(['git commit -m y && git push'])
+})
+
 test('guardedAtStart is taken only by a profile call while implement is pending, so a later first call counts every guarded path as new', async ($, on) => {
   const changed = ['CLAUDE.md']
   boot(on, baseRoutes(changed))
@@ -174,6 +250,7 @@ test('a push whose checkout is unknown or detached is guarded as the session run
   expect(pushed).toEqual([])
 
   changed.pop()
-  await $.tool.call({ tool: 'Bash', command: 'git push && git -C /repo push origin HEAD:other' })
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await $.tool.call({ tool: 'Bash', command: 'git -C /repo push origin HEAD:other' })
   expect(ledgerOf(files, '/home/dev/.claude/pipeline/o-r/ABC-6').filter(entry => entry.event === 'push').map(({ dir }) => dir)).toEqual(['/repo', '/repo'])
 })

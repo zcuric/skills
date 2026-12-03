@@ -284,27 +284,32 @@ const gitPushDir = (words: readonly Word[], dir: string | null, home: string | u
   return options.some(isDryRun) ? undefined : pushDir
 }
 
+export type Push = { dir: string | null; chained: boolean }
+
 /**
- * Every checkout a `git push` in the command runs in, in order: `cd` moves the directory for the commands after it, `git -C`
- * composes, quoted text and heredoc bodies are not commands. null is a push whose directory cannot be known; a command that
- * cannot be parsed but says git and push is taken as a push from `cwd`.
+ * Every `git push` in the command, in order, with the checkout it runs in and whether a command other than `cd`/`pushd` runs before it
+ * in the line: `cd` moves the directory for the commands after it, `git -C` composes, quoted text and heredoc bodies are not commands.
+ * A null dir is a push whose directory cannot be known; a command that cannot be parsed but says git and push is a chained push from `cwd`.
  */
-export const pushDirs = (command: string, cwd: string, home?: string): Array<string | null> => {
+export const pushes = (command: string, cwd: string, home?: string): Push[] => {
   if (!/\bpush\b/.test(command)) return []
   try {
-    const found: Array<string | null> = []
+    const found: Push[] = []
     const stack: Array<string | null> = []
     let dir: string | null = cwd
+    let hasRunOther = false
     let segment: Token[] = []
     const run = (): void => {
       const words = unwrapped(commandWords(segment))
       segment = []
+      if (words.length === 0) return
       if (words[0]?.text === 'cd' || words[0]?.text === 'pushd') {
         dir = cdTarget(words.slice(1), dir, home)
         return
       }
       const pushed = gitPushDir(words, dir, home)
-      if (pushed !== undefined) found.push(pushed)
+      if (pushed !== undefined) found.push({ dir: pushed, chained: hasRunOther })
+      hasRunOther = true
     }
     for (const token of tokenize(command)) {
       if (token.kind === 'word' || token.text === '<') {
@@ -319,6 +324,9 @@ export const pushDirs = (command: string, cwd: string, home?: string): Array<str
     return found
   } catch (error) {
     if (!(error instanceof Unparsed)) throw error
-    return /\bgit\b/.test(command) ? [cwd] : []
+    return /\bgit\b/.test(command) ? [{ dir: cwd, chained: true }] : []
   }
 }
+
+/** The checkout of each push in the command, as `pushes` finds them. */
+export const pushDirs = (command: string, cwd: string, home?: string): Array<string | null> => pushes(command, cwd, home).map(push => push.dir)

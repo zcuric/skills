@@ -68,6 +68,18 @@ test('a criteria-dir path cannot leave the dir, and an unknown dir refuses every
   expect(insideCriteriaDir(undefined, 'pr-body.md')).toEqual({ ok: false, error: 'the run has no criteriaDir: call profile first.' })
 })
 
+test('start on a trunk branch says the run key moves with the ticket branch, and on a ticket branch does not', async ($, on) => {
+  const checkout = { branch: 'main' }
+  boot(on, [[['git', 'branch', '--show-current'], () => ({ stdout: `${checkout.branch}\n` })], NO_PR, ...baseRoutes])
+  mock.store(on)
+  fakeFs(on, { '/repo/.pr-pipeline.json': JSON.stringify(PROFILE) })
+  await $.session.start(START)
+  const moves = 'its key changes with it: read the key from "status" after branching'
+  expect(String((await $.tool.call({ tool: TOOL, action: 'start', ticket: 'ABC-9' })).result)).toContain(moves)
+  checkout.branch = 'feature/current'
+  expect(String((await $.tool.call({ tool: TOOL, action: 'start', ticket: 'ABC-1' })).result)).not.toContain(moves)
+})
+
 test('pr-create opens the PR on the run base with the body file, adds the type and review labels and records the PR', async ($, on) => {
   const { calls, files } = await setup($, on, [CREATED], { [`${DIR}/pr-body.md`]: 'Body with `@ana` in code' })
   const created = await call($, { action: 'pr-create', title: 'Fix the thing', type: 'feature', draft: true })
@@ -127,13 +139,26 @@ test('labels matches label names in any case, skips a null profile label, and re
 
   expect((await call($, { action: 'labels', state: 'verified' })).answer)
     .toEqual({ added: [], removed: ['Review', 'Needs Work'], skipped: 'aiVerified is null in the profile' })
-  expect((await call($, { action: 'labels', state: 'needsWork' })).answer).toEqual({ added: ['needs work'], removed: ['Review'] })
+  expect((await call($, { action: 'labels', state: 'needsWork' })).answer).toEqual({ added: [], removed: ['Review'] })
   fetching.isFailing = true
   expect((await call($, { action: 'labels', state: 'review' })).answer).toEqual({ added: ['review'], removed: [], labelsUnknown: true })
   expect(ran(calls, 'gh', 'pr', 'edit')).toEqual([
     ['gh', 'pr', 'edit', '42', '--repo', 'o/r', '--remove-label', 'Review', '--remove-label', 'Needs Work'],
-    ['gh', 'pr', 'edit', '42', '--repo', 'o/r', '--add-label', 'needs work', '--remove-label', 'Review'],
+    ['gh', 'pr', 'edit', '42', '--repo', 'o/r', '--remove-label', 'Review'],
     ['gh', 'pr', 'edit', '42', '--repo', 'o/r', '--add-label', 'review'],
+  ])
+})
+
+test('labels adds only what the PR lacks, edits nothing when it already has the state, and ledgers each call', async ($, on) => {
+  const { calls, files, world } = await setup($, on, [], {}, { prUrl: PR_URL })
+  world.view = prView({ headRefName: 'feature/current', labels: [{ name: 'Review' }, { name: 'bug' }] })
+  expect((await call($, { action: 'labels', state: 'review' })).answer).toEqual({ added: [], removed: [] })
+  expect(ran(calls, 'gh', 'pr', 'edit')).toEqual([])
+  world.view = prView({ headRefName: 'feature/current', labels: [{ name: 'Needs Work' }, { name: 'review' }] })
+  expect((await call($, { action: 'labels', state: 'needsWork' })).answer).toEqual({ added: [], removed: ['review'] })
+  expect(ledgerOf(files, DIR).filter(line => line.event === 'labels').map(({ state, added, removed }) => ({ state, added, removed }))).toEqual([
+    { state: 'review', added: [], removed: [] },
+    { state: 'needsWork', added: [], removed: ['review'] },
   ])
 })
 
@@ -166,8 +191,8 @@ const commentRoutes = (help: string): Route[] => [
 test('comment posts a criteria-dir file with attachments, probing --attach once, and links it on the current stage', async ($, on) => {
   const { calls } = await setup($, on, commentRoutes('Flags:\n  --attach file   attach a file\n'), { [`${DIR}/proof.md`]: 'Proof', [`${DIR}/shot.png`]: 'png' }, { prUrl: PR_URL })
   await $.tool.call({ tool: TOOL, action: 'stage', stage: 'verify', status: 'running' })
-  expect((await call($, { action: 'comment', target: 'pr', file: 'proof.md', attach: ['shot.png'] })).answer).toEqual({ url: COMMENT_URL })
-  expect((await call($, { action: 'comment', target: 'pr', file: `${DIR}/proof.md`, stage: 'proof', label: 'Proof' })).answer).toEqual({ url: COMMENT_URL })
+  expect((await call($, { action: 'comment', target: 'pr', file: 'proof.md', attach: ['shot.png'] })).answer).toEqual({ url: COMMENT_URL, attached: ['shot.png'] })
+  expect((await call($, { action: 'comment', target: 'pr', file: `${DIR}/proof.md`, stage: 'proof', label: 'Proof', attach: [] })).answer).not.toHaveProperty('attached')
   expect(ran(calls, 'gh', 'pr', 'comment', '--help')).toHaveLength(1)
   expect(ran(calls, 'gh', 'pr', 'comment', '42')).toEqual([
     ['gh', 'pr', 'comment', '42', '--repo', 'o/r', '--body-file', `${DIR}/proof.md`, '--attach', './shot.png#shot.png'],
@@ -191,9 +216,19 @@ test('comment runs gh in the posted file\'s directory with attachments relative 
 
   expect((await call($, { action: 'comment', target: 'pr', file: 'proof.md', attach: ['e2e/a.png'] })).answer).toMatchObject({ attachSkipped: 'this gh has no --attach' })
   probe.isFailing = false
-  expect((await call($, { action: 'comment', target: 'pr', file: 'proof.md', attach: ['e2e/a.png'] })).answer).toEqual({ url: COMMENT_URL })
+  expect((await call($, { action: 'comment', target: 'pr', file: 'proof.md', attach: ['e2e/a.png'] })).answer).toEqual({ url: COMMENT_URL, attached: ['e2e/a.png'] })
   expect(ran(calls, 'gh', 'pr', 'comment', '--help')).toHaveLength(2)
   expect(commented.at(-1)).toEqual({ argv: ['gh', 'pr', 'comment', '42', '--repo', 'o/r', '--body-file', `${DIR}/proof.md`, '--attach', './e2e/a.png#a.png'], cwd: DIR })
+})
+
+test('comment takes a ~/ path inside the criteria dir, refuses one outside it, and ledgers what it posted', async ($, on) => {
+  const { calls, files } = await setup($, on, commentRoutes('  --attach file\n'), { [`${DIR}/proof.md`]: 'Proof', [`${DIR}/shot.png`]: 'png', '/home/dev/notes.md': 'Notes' }, { prUrl: PR_URL })
+  expect((await call($, { action: 'comment', target: 'pr', file: '~/notes.md' })).deny).toMatch(/^pr-pipeline: "file": ~\/notes\.md is outside the criteria dir/)
+  expect((await call($, { action: 'comment', target: 'pr', file: '~/.claude/pipeline/o-r/ABC-1/proof.md', attach: ['~/.claude/pipeline/o-r/ABC-1/shot.png'] })).answer)
+    .toEqual({ url: COMMENT_URL, attached: ['~/.claude/pipeline/o-r/ABC-1/shot.png'] })
+  expect(ran(calls, 'gh', 'pr', 'comment', '42')).toEqual([['gh', 'pr', 'comment', '42', '--repo', 'o/r', '--body-file', `${DIR}/proof.md`, '--attach', './shot.png#shot.png']])
+  expect(ledgerOf(files, DIR).filter(line => line.event === 'comment').map(({ target, url, attached }) => ({ target, url, attached })))
+    .toEqual([{ target: 'pr', url: COMMENT_URL, attached: 1 }])
 })
 
 test('comment without --attach posts the text and says which files it skipped', async ($, on) => {

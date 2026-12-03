@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { boot, fakeFs, ledgerOf, PR_URL, prRoutes, prThread, prView, ran, START, TOOL } from './kit'
+import { boot, fakeBash, fakeFs, ledgerOf, PR_URL, prRoutes, prThread, prView, ran, START, TOOL } from './kit'
 import type { PrWorld, Route } from './kit'
 
 const FORK = 'f'.repeat(40)
@@ -396,7 +396,7 @@ const postWorld = async ($: Engine, on: Parameters<typeof boot>[0], review: Reco
   const world: PrWorld = { view, threads: [] }
   const posts: PostCall[] = []
   const puts: string[] = []
-  const { calls } = boot(on, repoRoutes([
+  const { calls, clock } = boot(on, repoRoutes([
     ...routes,
     [['gh', 'api', '-X', 'POST', 'repos/o/r/pulls/42/reviews'], (_argv, stdin) => {
       const payload = JSON.parse(stdin ?? '{}') as PostCall
@@ -414,11 +414,12 @@ const postWorld = async ($: Engine, on: Parameters<typeof boot>[0], review: Reco
   mock.store(on)
   const files: Record<string, string> = { '/repo/.pr-pipeline.json': JSON.stringify(PROFILE), [`${DIR}/review.json`]: JSON.stringify(review) }
   fakeFs(on, files)
+  const pushed = fakeBash(on)
   await $.session.start(START)
   const branch = 'feature/abc-1'
   await $.tool.call({ tool: TOOL, action: 'start', branch, ticket: 'ABC-1', prUrl: PR_URL })
   await $.tool.call({ tool: TOOL, action: 'profile', branch })
-  return { calls, posts, puts, branch, world, files }
+  return { calls, clock, pushed, posts, puts, branch, world, files }
 }
 
 const POSTED = { stdout: JSON.stringify({ id: 77, html_url: `${PR_URL}#pullrequestreview-77` }) }
@@ -621,6 +622,130 @@ test('ready takes the verdict review-post wrote, and refuses a review of an olde
   expect((await ready()).deny).toBe('pr-pipeline: "ready" refused: the AI review is of aaaaaaa, the PR head is eeeeeee: run the delta review first.')
   fetching.isFailing = true
   expect((await ready()).deny).toMatch(/^pr-pipeline: "ready" refused: the PR head is unknown \(.*HTTP 502.*\)\.$/)
+})
+
+/** A run on feature/abc-1 labelled ready at HEAD, with ready and review labels in its profile; `checkout.head` is what `git rev-parse HEAD` answers. */
+const readyWorld = async ($: Engine, on: Parameters<typeof boot>[0], readyLabel: string | null = 'ready') => {
+  const checkout = { head: HEAD, editError: '' }
+  const world = await postWorld($, on, { event: 'APPROVE', body: 'x', comments: [] }, () => POSTED, [
+    [['git', 'rev-parse', 'HEAD'], () => ({ stdout: `${checkout.head}\n` })],
+    [['gh', 'pr', 'edit'], () => (checkout.editError === '' ? { stdout: '' } : { exitCode: 1, stderr: checkout.editError })],
+    [['gh', 'api', 'repos/o/r/pulls/42/reviews/77/comments?per_page=100'], { stdout: '[]' }],
+  ], prView({ headRefOid: HEAD, labels: [{ name: 'review' }] }))
+  world.files['/repo/.pr-pipeline.json'] = JSON.stringify({ ...PROFILE, labels: { ...PROFILE.labels, stateReview: 'review', readyToMerge: readyLabel } })
+  await $.tool.call({ tool: TOOL, action: 'profile', branch: world.branch })
+  await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 5, confidence: 90 })
+  await $.tool.call({ tool: TOOL, action: 'batch', branch: world.branch, calls: [
+    { action: 'stage', stage: 'acceptance', criterion: 'It works', met: 'yes' },
+    { action: 'stage', stage: 'acceptance', status: 'done' },
+    { action: 'stage', stage: 'verify', status: 'skipped' },
+    { action: 'stage', stage: 'risk', risk: 'low' },
+  ] })
+  const readied = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'labels', branch: world.branch, state: 'ready' })).result))
+  world.world.view = prView({ headRefOid: HEAD, labels: [{ name: 'ready' }] })
+  const editsBefore = ran(world.calls, 'gh', 'pr', 'edit').length
+  const editsSince = () => ran(world.calls, 'gh', 'pr', 'edit').slice(editsBefore)
+  const runOf = async () => JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: world.branch, detail: 'full' })).result))
+  return { ...world, checkout, readied, editsSince, runOf }
+}
+
+test('a push of a new commit after ready swaps ready back to review, flags the run once and ledgers the swap', async ($, on) => {
+  const world = await readyWorld($, on)
+  expect(world.readied).toEqual({ added: ['ready'], removed: ['review'] })
+  expect((await world.runOf()).readyHead).toBe(HEAD)
+  world.checkout.head = 'e'.repeat(40)
+  world.world.view = prView({ headRefOid: 'e'.repeat(40), labels: [{ name: 'ready' }] })
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await world.clock.settle()
+
+  expect(world.editsSince()).toEqual([['gh', 'pr', 'edit', '42', '--repo', 'o/r', '--add-label', 'review', '--remove-label', 'ready']])
+  const run = await world.runOf()
+  expect(run.readyHead).toBeUndefined()
+  expect(run.stages.flatMap((stage: { flags: string[] }) => stage.flags)).toEqual(['Ready label removed: pushed after the proof'])
+  expect(ledgerOf(world.files, DIR).filter(line => line.event === 'labels').map(({ t: _t, run: _run, ...line }) => line)).toEqual([
+    { event: 'labels', state: 'ready', added: ['ready'], removed: ['review'] },
+    { event: 'labels', state: 'review', added: ['review'], removed: ['ready'], auto: true },
+  ])
+  expect(JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: world.branch })).result)).stale).toBe('AI review predates a force-push')
+
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await world.clock.settle()
+  expect(world.editsSince()).toHaveLength(1)
+})
+
+test('a push of the commit labelled ready leaves the labels alone', async ($, on) => {
+  const world = await readyWorld($, on)
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await world.clock.settle()
+  expect(world.editsSince()).toEqual([])
+  expect((await world.runOf()).readyHead).toBe(HEAD)
+  expect(JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'status', branch: world.branch })).result))).not.toHaveProperty('stale')
+})
+
+test('a later labels state clears the ready head, so a push of a new commit reads no HEAD and makes no gh pr call', async ($, on) => {
+  const world = await readyWorld($, on)
+  await $.tool.call({ tool: TOOL, action: 'labels', branch: world.branch, state: 'needsWork' })
+  expect((await world.runOf()).readyHead).toBeUndefined()
+  world.checkout.head = 'e'.repeat(40)
+  const before = world.calls.length
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await world.clock.settle()
+  const after = world.calls.slice(before)
+  expect(ran(after, 'gh', 'pr')).toEqual([])
+  expect(ran(after, 'git', 'rev-parse', 'HEAD')).toEqual([])
+})
+
+test('a labels call whose gh edit fails keeps the ready head and ledgers nothing', async ($, on) => {
+  const world = await readyWorld($, on)
+  world.checkout.editError = 'HTTP 403'
+  expect((await $.tool.call({ tool: TOOL, action: 'labels', branch: world.branch, state: 'review' })).deny).toMatch(/^pr-pipeline: labels not changed: .*403/)
+  expect((await world.runOf()).readyHead).toBe(HEAD)
+  expect(ledgerOf(world.files, DIR).filter(line => line.event === 'labels').map(line => line.state)).toEqual(['ready'])
+})
+
+test('ready is refused while a stage carries a flag that needs a human look', async ($, on) => {
+  const world = await readyWorld($, on)
+  expect(world.readied).toEqual({ added: ['ready'], removed: ['review'] })
+  for (const flag of ['Guarded change allowed: CLAUDE.md — the ticket says so', 'Guarded paths not checked: the base branch is unknown', 'CI fix cap reached: lint had three fix pushes']) {
+    await $.tool.call({ tool: TOOL, action: 'stage', branch: world.branch, stage: 'risk', flag })
+    expect((await $.tool.call({ tool: TOOL, action: 'labels', branch: world.branch, state: 'ready' })).deny)
+      .toContain(`a human look is needed: ${flag}`)
+  }
+})
+
+test('labels ready with no ready label in the profile records no ready head', async ($, on) => {
+  const world = await readyWorld($, on, null)
+  expect(world.readied).toMatchObject({ added: [], skipped: 'readyToMerge is null in the profile' })
+  expect((await world.runOf()).readyHead).toBeUndefined()
+})
+
+test('a failed swap after a push flags why and keeps the ready head', async ($, on) => {
+  const world = await readyWorld($, on)
+  world.checkout.editError = 'HTTP 403'
+  world.checkout.head = 'e'.repeat(40)
+  expect((await $.tool.call({ tool: 'Bash', command: 'git push' })).deny).toBeUndefined()
+  await world.clock.settle()
+  const run = await world.runOf()
+  expect(run.readyHead).toBe(HEAD)
+  expect(run.stages.flatMap((stage: { flags: string[] }) => stage.flags)).toEqual([expect.stringMatching(/^Ready label not removed: .*403/)])
+})
+
+test('a push from a run never labelled ready reads no HEAD and edits no label', async ($, on) => {
+  const world = await postWorld($, on, { body: 'x', comments: [] }, () => POSTED)
+  const before = world.calls.length
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await world.clock.settle()
+  const after = world.calls.slice(before)
+  expect(ran(after, 'git', 'rev-parse', 'HEAD')).toEqual([])
+  expect(ran(after, 'gh', 'pr', 'edit')).toEqual([])
+  expect(ledgerOf(world.files, DIR).filter(line => line.event === 'push')).toHaveLength(1)
+})
+
+test('review-post edits no label when the PR already carries the verdict label and lacks the other', async ($, on) => {
+  const world = await postWorld($, on, { body: 'x', comments: [] }, () => POSTED, [], prView({ labels: [{ name: 'AI: LGTM' }] }))
+  const answer = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'review-post', branch: world.branch, verdict: 'lgtm', score: 4, confidence: 80 })).result))
+  expect(answer.labels).toEqual({ added: [], removed: [] })
+  expect(ran(world.calls, 'gh', 'pr', 'edit')).toEqual([])
 })
 
 test('review-post seeds its own threads whatever their text, and a later thread records the review round', async ($, on) => {

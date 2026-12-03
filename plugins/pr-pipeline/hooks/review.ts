@@ -539,12 +539,15 @@ export const labelsOnPr = (wanted: ReadonlyArray<string | null>, onPr: readonly 
   return [...new Set(onPr.filter(name => names.has(name.toLowerCase())))]
 }
 
-/** Swaps the AI review labels by verdict; a null label is skipped, only a label on the PR is removed, and none when `onPr` is null (unread). */
+/**
+ * Swaps the AI review labels by verdict; a null label is skipped, one the PR already carries is not added again, only a label on the PR is
+ * removed, and none when `onPr` is null (unread).
+ */
 export async function swapLabels(
   $: EngineInterface, ref: PrRef, cwd: string | undefined, labels: ProfileLabels, verdict: ReviewVerdict, onPr: readonly string[] | null,
 ): Promise<LabelSwap> {
   const [add, remove] = verdict === 'lgtm' ? [labels.aiLgtm, labels.aiChangesRequested] : [labels.aiChangesRequested, labels.aiLgtm]
-  const added = add === null ? [] : [add]
+  const added = add === null || (labelsOnPr([add], onPr)?.length ?? 0) > 0 ? [] : [add]
   const removed = (labelsOnPr([remove], onPr) ?? []).filter(name => add === null || name.toLowerCase() !== add.toLowerCase())
   const unknown = onPr === null ? { labelsUnknown: true as const } : {}
   if (added.length === 0 && removed.length === 0) return { added, removed, ...unknown }

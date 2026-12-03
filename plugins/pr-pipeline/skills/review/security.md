@@ -31,7 +31,7 @@ git diff -U0 $BASE...HEAD | rg -o -i "^\+.*?(authorize|can\(|PreAuthorize|login_
 git diff -U0 $BASE...HEAD | rg -i "^\+.*((api[_-]?key|secret|token|passw(or)?d)\w*[\"']?\s*(:|=|=>)\s*[\"'][^\"' ]{8,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,})"
 ```
 
-**Delta mode** (`since <sha>`): the lane runs again only when the delta itself fires a signal, at the depth the delta's signals give (`sensitive` still forces deep). Otherwise nothing is dispatched and the body line reads `Security: unchanged since <short sha>`.
+**Delta mode** (`since <sha>`): the lane runs again only when the delta itself fires a signal, at the depth the delta's signals give (`sensitive` still forces deep). Otherwise nothing is dispatched (body line in step 7).
 
 ## 2. The prompt
 
@@ -91,7 +91,7 @@ Write `<criteriaDir>/security.json` after verification:
 }
 ```
 
-`coverage` is the agent's rows after verification: an area whose only findings the verifier dropped goes back to `checked`. `notVerified` has one entry per `not_verified` row, `<area>: <why>`. At depth `skip`, write `depth`, `headSha` and empty lists. Stage 5 reads `attack` to write the fix's test, and stage 6c to drive the refused request.
+`coverage` is the agent's rows after verification: an area whose only findings the verifier dropped goes back to `checked`. `notVerified` has one entry per `not_verified` row, `<area>: <why>`. At depth `skip`, write `depth`, `headSha` and empty lists. A delta that dispatched nothing leaves the file as it is. Stage 5 reads `attack` to write the fix's test, and stage 6c to drive the refused request.
 
 ## 7. Body line and record
 
@@ -106,4 +106,4 @@ The review body carries one `Security:` line, always, right after the conclusion
 
 Any `not_verified` row adds ` · not verified: <area> (<why>)` to the end, one per area: `Security: clean · 9 areas checked, 2 n/a · not verified: first_party (billing-api is not checked out)`.
 
-Record on stage `review`, in the existing calls: a `note` `Security: <depth> · <the body line's text after "Security: ">` (`Security: deep · 1 high · authz`), and a `flag` per `not_verified` area (`Security not verified: first_party (billing-api is not checked out)`).
+Record on stage `review`, in the existing calls: a `note` `Security: <depth> · <the body line's text after "Security: ">` (`Security: deep · 1 high · authz`; a delta that dispatched nothing: `Security: unchanged since <sha>`), and a `flag` per `not_verified` area (`Security not verified: first_party (billing-api is not checked out)`).

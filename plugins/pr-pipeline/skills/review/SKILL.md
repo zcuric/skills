@@ -13,9 +13,9 @@ The `mcp__pr-pipeline__pipeline` tool is deferred: when it is not loaded, load i
 
 From the pipeline: the run key, the PR number, `<criteriaDir>`, the class, the backend, the model and the effort; pass the run key as `branch` on every `mcp__pr-pipeline__pipeline` call. Standalone (`/pr-pipeline:review <n>`): when a pipeline run exists for the branch, `{ action: "profile" }` returns the resolved profile and `criteriaDir`; otherwise read `.pr-pipeline.json`, then `.claude/pr-pipeline.json` (from `origin/<base>` when the PR changes or adds it), else defaults. Take the backend, model and effort from `{ action: "settings" }` (`reviewer`, `review_model`, `review_effort`), and treat the PR as the feature class unless the diff shows a sensitive signal (auth, permissions, money, PII, migrations, contracts, infra, secrets, dependency bumps).
 
-**Delta mode.** `since <sha>` (from the pipeline before stage 7, or from the pane's stale-review button) reviews only `git diff <sha>..HEAD`: that diff, its files and `<sha>` as the base SHA stand in for the full diff, the changed file list and `$BASE` everywhere below. Everything else runs the same: one posted review, the label swap, and stage `review` opened again through a new `running` call, which the tool turns into the next attempt.
+**Delta mode.** `since <sha>` (from the pipeline before stage 7, or from the pane's stale-review button) reviews only `git diff <sha>..HEAD`: that diff, its files and `<sha>` as the base SHA stand in for the full diff, the changed file list and `$BASE` everywhere below. Everything else runs the same: one posted review, the label swap, and stage `review` opened again through a new `running` call, which the tool turns into the next attempt. The PR description is not judged.
 
-**Round cap.** The third AI review of a PR is the last one: past three rounds a reviewer mostly turns up older bugs in the same code. `review-post` refuses a fourth (`round cap reached: …`) unless `override: true`, which only a person asking for this review themself in this turn allows. `review-prepare` answers `round` up front: at 4 or more, dispatch nothing, record `flag: "Three AI review rounds without a clean pass; the approach needs a person's look"`, close the stage `failed`, and say so.
+**Round cap.** The third AI review of a PR is the last one. `review-post` refuses a fourth (`round cap reached: …`) unless `override: true`, which only a person asking for this review themself in this turn allows. `review-prepare` answers `round` up front: at 4 or more, dispatch nothing, record `flag: "Three AI review rounds without a clean pass; the approach needs a person's look"`, close the stage `failed`, and say so.
 
 ## Gather
 
@@ -39,9 +39,9 @@ Standalone with no pipeline run for the branch, the tool refuses `review-prepare
 Read `<criteriaDir>/review-context.md` first, in full: the pull request, the acceptance criteria, the changed files, the rule files and the findings already posted. Base SHA: `<base>`. The diff is `git diff <base>...HEAD`.
 ```
 
-In delta mode the last sentence reads ``The diff is `git diff <base>..HEAD`, and only that.``
+In delta mode the last sentence reads ``The diff is `git diff <base>..HEAD`, and only that; do not judge the PR description against it.``
 
-**CLI backends (codex, opencode, custom).** They read one file. Build `<criteriaDir>/review-prompt.md` with shell redirection, never by reading the parts into this session: the body of the plugin's `agents/reviewer.md` (two directories up from this skill's directory; everything after its front matter), then `review-context.md`, then the diff in a `diff` block. With `diffBytes` over 200000, leave the diff out and append one line telling the reviewer to read the files itself.
+**CLI backends (codex, opencode, custom).** They read one file. Build `<criteriaDir>/review-prompt.md` with shell redirection, never by reading the parts into this session: the body of the plugin's `agents/reviewer.md` (two directories up from this skill's directory; everything after its front matter), then `review-context.md`, then the diff in a `diff` block (in delta mode, then the delta sentence above). With `diffBytes` over 200000, leave the diff out and append one line telling the reviewer to read the files itself.
 
 ## Backends
 
@@ -60,13 +60,13 @@ opencode and custom have no read-only sandbox. Run `git status --porcelain` befo
 
 ### One reviewer
 
-One reviewer walks every question in one run, a whole pass. `copy`, `style` and `quick-fix` run it at the routed effort; `feature` and every class above at the routed effort, raised to `high` when routed lower. Delta mode runs at the effort its caller gives. Focused passes were dropped: replayed on twelve merged PRs held back from tuning, the whole pass at high effort caught 4 of 12 defects a second reviewer had found, and focused passes caught 3 each and added none of their own.
+One reviewer walks every question in one run, a whole pass. `copy`, `style` and `quick-fix` run it at the routed effort; `feature` and every class above at the routed effort, raised to `high` when routed lower. Delta mode runs at the effort its caller gives.
 
 Dispatch the reviewer, the rules lane and the security lane in one message, so the review takes as long as its slowest agent.
 
 ### Rules lane
 
-The reviewer leaves the repo's written rules to a separate cheap agent, so a rule is never missed because a reviewer was tracing a retry path. Read `rules.md` in this directory when `review-prepare` answered with at least one entry in `rules`: it has the dispatch and what happens to rule findings. With no rule files, skip it without a word.
+The reviewer leaves the repo's written rules to a separate cheap agent. Read `rules.md` in this directory when `review-prepare` answered with at least one entry in `rules`: it has the dispatch and what happens to rule findings. With no rule files, skip it without a word.
 
 ### Choosing the backend
 
@@ -182,7 +182,7 @@ Checked: the null-address path in `ExportService::row()`, both callers, the new 
 
   | Score | When | Label | Light |
   | --- | --- | --- | --- |
-  | 5 | `lgtm`, nothing posted or held in `review-held.json`, `description_confidence` 80 or more, no criterion `false` | ready to merge | 🟢 |
+  | 5 | `lgtm`, nothing posted or held in `review-held.json`, `description_confidence` 80 or more (not in delta mode), no criterion `false` | ready to merge | 🟢 |
   | 4 | any other `lgtm` | minor fixes | 🟢 |
   | 3 | `changes_requested` with no high | fix before merge | 🟡 |
   | 2 | one high | significant bugs | 🔴 |
@@ -194,7 +194,7 @@ Checked: the null-address path in `ExportService::row()`, both callers, the new 
 - The findings table has one row per posted line comment, sorted high, medium, low, pre-existing: the severity with its emoji, the title linked to its line comment, `path:line`, the confidence after verification. Omit it when nothing was posted.
 - `Checked:` only when nothing was posted: six at most of the reviewer's `checked` entries, the ones nearest the change's risk, each cut to its behaviour and its place (`retry after a failed upload, ExportJob.php:41`), joined with commas, so a reader sees what a clean pass rests on. The question names (`half-way ·`) are left off.
 - `Criteria:` only when the reviewer marked a criterion `false` or `partial`: `n of m met`, then the unmet and partial ones quoted.
-- `Description:` only when `description_confidence` is under 80: what the body says against what the diff does, in one sentence.
+- `Description:` only when `description_confidence` is under 80, never in delta mode: what the body says against what the diff does, in one sentence.
 - `Question:` one line per open question the ticket, the criteria and the PR body do not answer; `Pre-existing:` one line per pre-existing defect outside the diff, `path:line` and the consequence.
 - Nothing else: no image badges, no reviewer or model name, no footer, no praise. Stage 7 stays the record of the criteria; the `Criteria:` line only warns early.
 

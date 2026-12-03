@@ -177,6 +177,8 @@ export type PipelineRun = {
   reviewVerdict?: ReviewVerdict
   /** The round of the last AI review review-post closed */
   reviewRound?: number
+  /** The PR head a successful `labels` ready judged; a later push from another HEAD takes the ready label off */
+  readyHead?: string
   /** Set when the PR was first seen MERGED; the run closes itself five minutes later */
   mergedAt?: number
   /** Closed runs leave the pane's run lists; status still returns them */

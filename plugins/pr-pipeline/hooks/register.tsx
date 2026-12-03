@@ -12,7 +12,7 @@ import {
   pickedKeyFor, pipelineOptions, reopenRun, runConfidence, sessionScope, stageLabel,
 } from './runs'
 import { ARGUMENT_HINT, classifyTicket } from './ticket'
-import { afterBash, branchMoveBefore, handleTool, INPUT_SCHEMA, ledgerAgent, ledgerPush, pushGuardRefusal, TOOL_DESCRIPTION } from './tool'
+import { afterBash, afterPush, branchMoveBefore, handleTool, INPUT_SCHEMA, ledgerAgent, ledgerConductor, pushGuardRefusal, TOOL_DESCRIPTION } from './tool'
 
 const runs = atom({ plugin: 'pr-pipeline', key: 'runs' } as const, {} as Runs)
 const selectedKey = atom({ plugin: 'pr-pipeline', key: 'selectedKey' } as const, null as string | null)
@@ -406,7 +406,7 @@ export const register: Register = (on, rawOptions) => {
     await afterBash($, e.command, stdout, move).catch(err => $.ui.toast(String(err)))
     const outcome = typeof ran.result === 'object' && ran.result !== null ? (ran.result as Record<string, unknown>) : {}
     const isCompleted = !('isError' in ran && ran.isError === true) && outcome.interrupted !== true && outcome.backgroundTaskId === undefined
-    if (isCompleted) await ledgerPush($, e.command).catch(() => undefined)
+    if (isCompleted) await afterPush($, e.command).catch(() => undefined)
     return ran
   }).catch((_$, e, next) => next(e))
 
@@ -415,6 +415,7 @@ export const register: Register = (on, rawOptions) => {
       await ledgerAgent($, { agentId: e.agentId, durationMs: e.durationMs, ...(e.usage !== undefined ? { usage: e.usage } : {}) }).catch(() => undefined)
       return next(e)
     }
+    void ledgerConductor($, { durationMs: e.durationMs, ...(e.usage !== undefined ? { usage: e.usage } : {}) }).catch(() => undefined)
     void refreshIfStale($).catch(err => $.ui.toast(String(err)))
     void lookAtCwd($, false).catch(err => $.ui.toast(String(err)))
     return next(e)

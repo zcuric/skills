@@ -42,7 +42,7 @@ const setup = async ($: Engine, on: Parameters<typeof boot>[0], { withDir = true
 
 const line = (event: Record<string, unknown>): string => JSON.stringify({ t: '2026-12-01T10:00:00.000Z', run: 'o/r#b', ...event })
 
-test('summarizeLedger totals stages, agents, pushes and reviews, and counts bad lines as skipped', () => {
+test('summarizeLedger totals stages, agents, the conductor, pushes, reviews, comments and label states, and counts bad lines as skipped', () => {
   const text = [
     line({ event: 'stage', stage: 'implement', status: 'done', attempt: 1, durationMs: 60_000 }),
     line({ event: 'stage', stage: 'implement', status: 'running', attempt: 2 }),
@@ -54,6 +54,11 @@ test('summarizeLedger totals stages, agents, pushes and reviews, and counts bad 
     line({ event: 'outside-finding', threadId: 'T1', author: 'ana', afterReviewRound: 1 }),
     line({ event: 'review', round: 1, verdict: 'lgtm', score: 4 }),
     line({ event: 'outside-finding', threadId: 'T2', author: 'bob', afterReviewRound: 1 }),
+    line({ event: 'conductor', durationMs: 2_000, inputTokens: 7, outputTokens: 3, cacheReadTokens: 1, cacheCreationTokens: 0 }),
+    line({ event: 'conductor', durationMs: 1_000, inputTokens: 3, outputTokens: 1 }),
+    line({ event: 'comment', target: 'pr', url: 'u', attached: 1 }),
+    line({ event: 'labels', state: 'ready', added: ['ready'], removed: ['review'] }),
+    line({ event: 'labels', state: 'review', added: ['review'], removed: ['ready'], auto: true }),
     line({ event: 'teleport' }),
     '{not json',
     JSON.stringify({ event: 'push' }),
@@ -62,11 +67,14 @@ test('summarizeLedger totals stages, agents, pushes and reviews, and counts bad 
   expect(summarizeLedger(text)).toEqual({
     stages: { implement: { attempts: 2, durationMs: 90_000, status: 'done' } },
     agents: { count: 2, turns: 2, durationMs: 6_000, inputTokens: 110, outputTokens: 22, cacheReadTokens: 50, cacheCreationTokens: 5, estimatedCostUsd: 0.5 },
+    conductor: { turns: 2, durationMs: 3_000, inputTokens: 10, outputTokens: 4, cacheReadTokens: 1, cacheCreationTokens: 0 },
     pushes: 1,
     ciFixPushes: 1,
     reviews: [{ round: 1, verdict: 'lgtm', score: 4 }],
+    comments: 1,
+    labels: ['ready', 'review'],
     outsideFindings: { count: 2, afterLgtm: 1 },
-    events: 10,
+    events: 15,
     skipped: 3,
   })
 })
@@ -138,6 +146,37 @@ test('a push is ledgered only when it ran to success on a branch with an unfinis
   outcome.answer = { result: { stdout: '', stderr: '', interrupted: false } }
   await $.tool.call({ tool: 'Bash', command: 'git status' })
   expect(ledgerOf(files, DIR).filter(entry => entry.event === 'push').map(({ dir, branch }) => ({ dir, branch }))).toEqual([{ dir: '/repo', branch: 'feature/current' }])
+})
+
+test('a push from a run whose proof is done is ledgered, and from a closed run is not', async ($, on) => {
+  const { files } = await setup($, on, { hooks: () => fakeBash(on) })
+  expect((await $.tool.call({ tool: TOOL, action: 'batch', calls: [
+    ...['enhance', 'implement', 'pr', 'review', 'address', 'verify', 'acceptance', 'risk'].map(stage => ({ action: 'stage', stage, status: 'skipped' })),
+    { action: 'stage', stage: 'proof', status: 'done' },
+  ] })).result).toMatch(/"ran":9/)
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await $.tool.call({ tool: TOOL, action: 'close' })
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  expect(ledgerOf(files, DIR).filter(entry => entry.event === 'push')).toHaveLength(1)
+})
+
+test('a main-loop turn is ledgered as the conductor while the session has one unfinished run', async ($, on) => {
+  const { clock, files } = await setup($, on, { hooks: () => on('turn.complete', (_$, e) => ({ text: e.answer })) })
+  const usage = { input_tokens: 900, output_tokens: 100, cache_read_input_tokens: 4000, cache_creation_input_tokens: 60, model: 'claude-opus-5' }
+  await $.turn.complete({ answer: 'a', durationMs: 3_000, isAborted: false, turnId: 't1', reason: 'answer', usage })
+  await $.turn.complete({ answer: 'b', durationMs: 500, isAborted: false, turnId: 't2', reason: 'answer' })
+  expect((await $.tool.call({ tool: TOOL, action: 'batch', calls: [
+    ...['enhance', 'implement', 'pr', 'review', 'address', 'verify', 'acceptance', 'risk'].map(stage => ({ action: 'stage', stage, status: 'skipped' })),
+    { action: 'stage', stage: 'proof', status: 'done' },
+  ] })).result).toMatch(/"ran":9/)
+  await $.turn.complete({ answer: 'c', durationMs: 700, isAborted: false, turnId: 't3', reason: 'answer', usage })
+  await clock.settle()
+  expect(ledgerOf(files, DIR).filter(entry => entry.event === 'conductor').map(({ t: _t, run: _run, ...entry }) => entry)).toEqual([
+    { event: 'conductor', durationMs: 3_000, inputTokens: 900, outputTokens: 100, cacheReadTokens: 4000, cacheCreationTokens: 60 },
+    { event: 'conductor', durationMs: 500, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 },
+  ])
+  const summary = JSON.parse(String((await $.tool.call({ tool: TOOL, action: 'ledger' })).result))
+  expect(summary.conductor).toEqual({ turns: 2, durationMs: 3_500, inputTokens: 900, outputTokens: 100, cacheReadTokens: 4000, cacheCreationTokens: 60 })
 })
 
 test('a finished subagent of a session with an unfinished run is ledgered with its tokens', async ($, on) => {

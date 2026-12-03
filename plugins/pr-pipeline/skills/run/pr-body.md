@@ -1,12 +1,12 @@
 # PR body
 
-The body stage 3 writes. With `prBody: "visual-pr"` it is for a reader who skims, so it shows the change rather than narrating it:
+The body stage 3 writes, `<n>` in the strip being the number of criteria. With `prBody: "visual-pr"` it is for a reader who skims, so it shows the change rather than narrating it:
 
 ```markdown
 <linkLine, expanded; omit the line when there is none>
 
 <!-- pipeline-status -->
-⚪ Merge risk: pending · Review: pending · Acceptance: 0/4 · e2e: pending
+⚪ Merge risk: pending · Review: pending · Acceptance: 0/<n> · e2e: pending
 <!-- /pipeline-status -->
 
 ## Summary

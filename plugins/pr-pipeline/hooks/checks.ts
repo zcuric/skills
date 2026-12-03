@@ -48,12 +48,12 @@ export const mentionRefusal = (texts: ReadonlyArray<readonly [name: string, text
 
 export type InsidePath = { ok: true; path: string } | { ok: false; error: string }
 
-/** `path` resolved against the criteria dir, refused when the dir is unknown or the path leaves it. */
-export const insideCriteriaDir = (criteriaDir: string | undefined, path: string): InsidePath => {
+/** `path` resolved against the criteria dir (a leading `~/` against `home`), refused when the dir is unknown or the path leaves it. */
+export const insideCriteriaDir = (criteriaDir: string | undefined, path: string, home?: string): InsidePath => {
   if (criteriaDir === undefined) return { ok: false, error: 'the run has no criteriaDir: call profile first.' }
   if (path === '') return { ok: false, error: 'an empty path is not a file in the criteria dir.' }
   const dir = joinPath('/', criteriaDir)
-  const resolved = joinPath(dir, path)
+  const resolved = joinPath(dir, home !== undefined && home !== '' && path.startsWith('~/') ? joinPath(home, path.slice(2)) : path)
   if (!resolved.startsWith(`${dir}/`)) return { ok: false, error: `${path} is outside the criteria dir ${dir}.` }
   return { ok: true, path: resolved }
 }

@@ -6,18 +6,23 @@ export type LedgerEvent = { event: string } & Record<string, unknown>
 
 type StageTotal = { attempts: number; durationMs: number; status: string }
 
+type Tokens = { durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number }
+
 export type LedgerSummary = {
   stages: Record<string, StageTotal>
-  agents: { count: number; turns: number; durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; estimatedCostUsd: number }
+  agents: { count: number; turns: number; estimatedCostUsd: number } & Tokens
+  conductor: { turns: number } & Tokens
   pushes: number
   ciFixPushes: number
   reviews: Array<{ round: number | null; verdict: string; score: number | null }>
+  comments: number
+  labels: string[]
   outsideFindings: { count: number; afterLgtm: number }
   events: number
   skipped: number
 }
 
-const KNOWN = new Set(['stage', 'review', 'push', 'pr-create', 'ci-fix', 'guard-allow', 'sync', 'agent', 'outside-finding'])
+const KNOWN = new Set(['stage', 'review', 'push', 'pr-create', 'ci-fix', 'guard-allow', 'sync', 'agent', 'outside-finding', 'labels', 'comment', 'conductor'])
 
 let queue: Promise<void> = Promise.resolve()
 
@@ -51,14 +56,28 @@ const parseLine = (line: string): Record<string, unknown> | null => {
   }
 }
 
-/** Per-stage time and attempts, distinct agents and their turns' tokens, pushes, reviews and outside findings; a malformed or unknown line counts as skipped. */
+const addTokens = (total: Tokens, entry: Record<string, unknown>): void => {
+  total.durationMs += num(entry.durationMs)
+  total.inputTokens += num(entry.inputTokens)
+  total.outputTokens += num(entry.outputTokens)
+  total.cacheReadTokens += num(entry.cacheReadTokens)
+  total.cacheCreationTokens += num(entry.cacheCreationTokens)
+}
+
+/**
+ * Per-stage time and attempts, distinct agents and their turns' tokens, the conductor's turns and tokens, pushes, reviews, comments, label
+ * states and outside findings; a malformed or unknown line counts as skipped.
+ */
 export function summarizeLedger(text: string): LedgerSummary {
   const summary: LedgerSummary = {
     stages: {},
     agents: { count: 0, turns: 0, durationMs: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, estimatedCostUsd: 0 },
+    conductor: { turns: 0, durationMs: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 },
     pushes: 0,
     ciFixPushes: 0,
     reviews: [],
+    comments: 0,
+    labels: [],
     outsideFindings: { count: 0, afterLgtm: 0 },
     events: 0,
     skipped: 0,
@@ -87,13 +106,15 @@ export function summarizeLedger(text: string): LedgerSummary {
       agents.turns += 1
       agentIds.add(typeof entry.agentId === 'string' ? entry.agentId : `#${agents.turns}`)
       agents.count = agentIds.size
-      agents.durationMs += num(entry.durationMs)
-      agents.inputTokens += num(entry.inputTokens)
-      agents.outputTokens += num(entry.outputTokens)
-      agents.cacheReadTokens += num(entry.cacheReadTokens)
-      agents.cacheCreationTokens += num(entry.cacheCreationTokens)
+      addTokens(agents, entry)
       agents.estimatedCostUsd += num(entry.estimatedCostUsd)
     }
+    if (entry.event === 'conductor') {
+      summary.conductor.turns += 1
+      addTokens(summary.conductor, entry)
+    }
+    if (entry.event === 'comment') summary.comments += 1
+    if (entry.event === 'labels' && typeof entry.state === 'string') summary.labels.push(entry.state)
     if (entry.event === 'push') summary.pushes += 1
     if (entry.event === 'ci-fix') summary.ciFixPushes += 1
     if (entry.event === 'review') {

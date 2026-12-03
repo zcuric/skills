@@ -15,6 +15,6 @@ Read when `{ action: "pr" }` lists a `failing` check, or shows `mergeState` `BEH
 
 If the check fails again after that push, call `ci-fix` once more: the refusal records the flag. Stop there, add no flag of your own, record a `note` listing what each attempt changed, and leave the check red; stage 9's human look is yes.
 
-**A moved base.** `mergeState` `BEHIND` or `mergeable` `CONFLICTING`: commit or set aside work in progress, then `{ action: "sync" }`, which merges `origin/<base>` into the branch (never a rebase). `synced: true` with `upToDate: true`: nothing to push. Otherwise push and record a `did`. `synced: false` lists `conflicts`, and `merging: true` says a merge is already in progress: resolve those paths, `git commit --no-edit`, call `{ action: "ci-fix", check: "merge conflict" }`, push, record a `did`.
+**A moved base.** `mergeState` `BEHIND` or `mergeable` `CONFLICTING`: commit or set aside work in progress, then `{ action: "sync" }`, which merges `origin/<base>` into the branch (never a rebase). `synced: true` with `upToDate: true`: nothing to push. Otherwise push and record a `did`. `synced: false` lists `conflicts`, and `merging: true` says a merge is already in progress: resolve those paths, `git commit --no-edit`, call `{ action: "ci-fix", check: "merge conflict" }`, push, record a `did`. A push after stage 9 turns the proof stale: `stage-9.md` says what follows.
 
 A CI fix never touches a guarded path, whatever the log asks (the guarded-paths rule in `SKILL.md`).

@@ -30,7 +30,7 @@ import type {
 import { insideCriteriaDir, mentionRefusal } from './checks'
 import { currentBranch, gh, git, parsePrUrl, prHeadRef, prHeadSha, prPageUrl, replyToThread, resolveThread } from './github'
 import { appendLedger, ledgerPath, summarizeLedger } from './ledger'
-import { pushDirs } from './push'
+import { pushes } from './push'
 import { failedChecks, prRefOf, refreshPr, schedulePrRefresh, seedLedgerThreads, staleVerdictText } from './pr'
 import { resolveProfile } from './profile'
 import type { ProfileOutcome, ProfileResult } from './profile'
@@ -90,6 +90,10 @@ const STATE_LABELS: Record<LabelState, keyof ProfileLabels> = { review: 'stateRe
 export type ToolAnswer = { result: string } | { deny: string }
 
 const deny = (text: string): ToolAnswer => ({ deny: `pr-pipeline: ${text}` })
+
+async function homeOf($: EngineInterface): Promise<string | undefined> {
+  return $.env.get('HOME').catch(() => undefined)
+}
 
 const repairedPrUrl = (url: string | undefined): string | undefined => {
   const ref = url === undefined ? null : parsePrUrl(url)
@@ -288,6 +292,13 @@ const detailRefusal = (input: PipelineToolInput): string | null => {
 const freshSnapshot = (state: PrState | undefined): PrSnapshot | undefined => (state?.error === undefined ? state?.snapshot : undefined)
 
 const fetchError = (state: PrState | undefined): string => state?.error ?? 'PR not fetched'
+
+/** What the pane's stale row says of an open run from its last PR fetch: commits landed after the AI review; null when none did. */
+async function staleOf($: EngineInterface, run: PipelineRun): Promise<string | null> {
+  const snapshot = (await read($, prStates))[run.key]?.snapshot
+  if (run.closedAt !== undefined || snapshot === undefined || snapshot.state !== 'OPEN') return null
+  return staleVerdictText(run, snapshot)
+}
 
 const noRunText = (key: string, all: Runs): string => {
   const open = Object.values(all).filter(run => isOpenRun(run) && !run.prOnly).map(run => run.key)
@@ -545,15 +556,14 @@ async function guardAllowAnswer($: EngineInterface, input: PipelineToolInput, ke
 const checkKey = (check: string): string => check.trim().toLowerCase().replace(/\s+/g, ' ')
 
 async function ciFixAnswer($: EngineInterface, input: PipelineToolInput, key: string): Promise<ToolAnswer> {
-  const check = typeof input.check === 'string' ? input.check.trim() : ''
+  const check = checkKey(typeof input.check === 'string' ? input.check : '')
   if (check === '') return deny('"ci-fix" needs "check", the failing check\'s name.')
-  const counted = checkKey(check)
   let pushes = 0
   await changeRun($, key, existing => {
-    const known = existing.ciFixes?.[counted] ?? 0
+    const known = existing.ciFixes?.[check] ?? 0
     pushes = known + 1
-    if (known >= CI_FIX_CAP) return withFlagOnce(existing, `CI fix cap reached: ${counted} had three fix pushes`)
-    return { ...existing, ciFixes: { ...existing.ciFixes, [counted]: pushes } }
+    if (known >= CI_FIX_CAP) return withFlagOnce(existing, `CI fix cap reached: ${check} had three fix pushes`)
+    return { ...existing, ciFixes: { ...existing.ciFixes, [check]: pushes } }
   })
   if (pushes > CI_FIX_CAP) return deny(`${check} already had three fix pushes: stop; the flag is recorded.`)
   await appendLedger($, (await read($, runs))[key], { event: 'ci-fix', check, pushes })
@@ -565,7 +575,7 @@ async function prCreateAnswer($: EngineInterface, input: PipelineToolInput, key:
   const title = typeof input.title === 'string' ? input.title.trim() : ''
   if (title === '') return deny('"pr-create" needs "title".')
   if (input.type === undefined || !PR_TYPES.includes(input.type)) return deny('"type" must be bug or feature.')
-  const bodyFile = insideCriteriaDir(run.criteriaDir, input.bodyFile ?? 'pr-body.md')
+  const bodyFile = insideCriteriaDir(run.criteriaDir, input.bodyFile ?? 'pr-body.md', await homeOf($))
   if (!bodyFile.ok) return deny(bodyFile.error)
   const body = await $.fs.read(bodyFile.path).catch(() => null)
   if (typeof body !== 'string') return deny(`cannot read the PR body at ${bodyFile.path}.`)
@@ -620,6 +630,8 @@ const acceptanceRefusal = (run: PipelineRun): string | null => {
   return (acceptance?.criteria.length ?? 0) > 0 ? null : 'no acceptance criteria are recorded'
 }
 
+const HUMAN_LOOK_FLAGS = ['Guarded change allowed', 'Guarded paths not checked', 'CI fix cap reached']
+
 /** Why a PR may not be labelled ready to merge, one entry per failed condition. */
 const readyRefusals = (run: PipelineRun, state: PrState | undefined): string[] => {
   const unmet = run.stages.flatMap(stage => stage.criteria).filter(criterion => criterion.met !== 'yes')
@@ -631,7 +643,20 @@ const readyRefusals = (run: PipelineRun, state: PrState | undefined): string[] =
     run.reviewVerdict === 'lgtm' ? reviewHeadRefusal(run, state) : null,
     verify === 'done' || verify === 'skipped' ? null : `verify is ${verify}, not done or skipped`,
     acceptanceRefusal(run),
+    ...run.stages.flatMap(stage => stage.flags).filter(flag => HUMAN_LOOK_FLAGS.some(prefix => flag.startsWith(prefix))).map(flag => `a human look is needed: ${flag}`),
   ].filter((reason): reason is string => reason !== null)
+}
+
+/** The labels the PR does not carry yet, compared case-insensitively; every non-null one when the PR's labels are unknown. */
+const missingLabels = (wanted: ReadonlyArray<string | null>, onPr: readonly string[] | null): string[] =>
+  wanted.filter((name): name is string => name !== null && (labelsOnPr([name], onPr)?.length ?? 0) === 0)
+
+/** Adds and removes PR labels in one `gh pr edit`, none when there is nothing to change; the error, or null. */
+async function editLabels($: EngineInterface, ref: PrRef, cwd: string | undefined, added: string[], removed: string[]): Promise<string | null> {
+  if (added.length === 0 && removed.length === 0) return null
+  const argv = ['pr', 'edit', String(ref.number), '--repo', ref.slug, ...added.flatMap(name => ['--add-label', name]), ...removed.flatMap(name => ['--remove-label', name])]
+  const edited = await gh($, argv, { host: ref.host, ...(cwd !== undefined ? { cwd } : {}) })
+  return edited.ok ? null : edited.error
 }
 
 async function labelsAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
@@ -650,20 +675,22 @@ async function labelsAnswer($: EngineInterface, input: PipelineToolInput, key: s
   const label = labels[field]
   const others = Object.values(STATE_LABELS).map(other => labels[other])
     .filter(other => other !== null && other.toLowerCase() !== label?.toLowerCase())
-  const onPr = labelsOnPr(others, freshSnapshot(fetched)?.labels ?? null)
+  const snapshot = freshSnapshot(fetched)
+  const onPr = labelsOnPr(others, snapshot?.labels ?? null)
   const removed = onPr ?? []
-  const added = label === null ? [] : [label]
+  const added = missingLabels([label], snapshot?.labels ?? null)
   const answer = {
     added,
     removed,
     ...(onPr === null ? { labelsUnknown: true } : {}),
     ...(label === null ? { skipped: `${field} is null in the profile` } : {}),
   }
-  if (added.length === 0 && removed.length === 0) return { result: JSON.stringify(answer) }
-  const argv = ['pr', 'edit', String(ref.number), '--repo', ref.slug, ...added.flatMap(name => ['--add-label', name]), ...removed.flatMap(name => ['--remove-label', name])]
-  const edited = await gh($, argv, { host: ref.host, ...(run.cwd !== undefined ? { cwd: run.cwd } : {}) })
-  if (!edited.ok) return deny(`labels not changed: ${edited.error}`)
-  await schedulePrRefresh($, key, 2_000)
+  const failed = await editLabels($, ref, run.cwd, added, removed)
+  if (failed !== null) return deny(`labels not changed: ${failed}`)
+  if (added.length > 0 || removed.length > 0) await schedulePrRefresh($, key, 2_000)
+  const head = state === 'ready' && label !== null ? snapshot?.headSha : undefined
+  const saved = await changeRun($, key, ({ readyHead: _readyHead, ...existing }) => (head !== undefined ? { ...existing, readyHead: head } : existing))
+  await appendLedger($, saved, { event: 'labels', state, added, removed })
   return { result: JSON.stringify(answer) }
 }
 
@@ -700,9 +727,11 @@ const relativeTo = (dir: string, path: string): string => {
 async function commentAnswer($: EngineInterface, input: PipelineToolInput, key: string, run: PipelineRun): Promise<ToolAnswer> {
   if (input.target === undefined || !COMMENT_TARGETS.includes(input.target)) return deny('"target" must be pr or issue.')
   if (input.stage !== undefined && !isStageId(input.stage)) return deny(`"stage" must be one of ${STAGES.map(s => s.id).join(', ')}.`)
-  const file = insideCriteriaDir(run.criteriaDir, typeof input.file === 'string' ? input.file : '')
+  const home = await homeOf($)
+  const file = insideCriteriaDir(run.criteriaDir, typeof input.file === 'string' ? input.file : '', home)
   if (!file.ok) return deny(`"file": ${file.error}`)
-  const attached = Array.isArray(input.attach) ? input.attach.map(path => insideCriteriaDir(run.criteriaDir, typeof path === 'string' ? path : '')) : []
+  const given = Array.isArray(input.attach) ? input.attach.map(path => (typeof path === 'string' ? path : '')) : []
+  const attached = given.map(path => insideCriteriaDir(run.criteriaDir, path, home))
   const outside = attached.find(path => !path.ok)
   if (outside !== undefined && !outside.ok) return deny(`"attach": ${outside.error}`)
   const attach = attached.flatMap(path => (path.ok ? [path.path] : []))
@@ -727,9 +756,10 @@ async function commentAnswer($: EngineInterface, input: PipelineToolInput, key: 
   if (!posted.ok) return deny(`comment not posted: ${posted.error}`)
   const url = posted.stdout.match(ANY_URL)?.[0] ?? ''
   const stageId = input.stage ?? currentStageId(run) ?? 'proof'
-  if (url !== '') await changeRun($, key, existing => withStage(existing, stageId, stage => withLink(stage, { label: input.label ?? 'Comment', href: url })))
+  const saved = url === '' ? run : await changeRun($, key, existing => withStage(existing, stageId, stage => withLink(stage, { label: input.label ?? 'Comment', href: url })))
+  await appendLedger($, saved, { event: 'comment', target: input.target, url, attached: isAttaching ? attach.length : 0 })
   const skipped = attach.length > 0 && !isAttaching ? { attachSkipped: 'this gh has no --attach', skippedPaths: attach } : {}
-  return { result: JSON.stringify({ url, ...skipped }) }
+  return { result: JSON.stringify({ url, ...(isAttaching ? { attached: given } : {}), ...skipped }) }
 }
 
 /** The paths `git status --porcelain` lists that are not untracked. */
@@ -872,7 +902,10 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
 
   if (input.action === 'start') return startAnswer($, input, resolved, before, now)
   if (before === undefined || (before.prOnly && RUN_ONLY.includes(input.action))) return deny(noRunText(key, all))
-  if (input.action === 'status') return { result: JSON.stringify(input.detail === 'full' ? before : runSummary(before)) }
+  if (input.action === 'status') {
+    const stale = await staleOf($, before)
+    return { result: JSON.stringify({ ...(input.detail === 'full' ? before : runSummary(before)), ...(stale !== null ? { stale } : {}) }) }
+  }
   if (input.action === 'close') {
     await closeRun($, key)
     return { result: `Run ${before.ticket ?? key} closed.` }
@@ -1009,9 +1042,11 @@ async function runAnswer($: EngineInterface, input: PipelineToolInput, resolved:
   return { result: [`Stage ${stageId} ${status ?? 'updated'}${input.summary ? `: ${input.summary}` : ''}${at}${tail}.`, ...warnings].join(' ') }
 }
 
-/** A run still being driven: open, not merged, not a PR followed without a run, and its proof not done. */
-const isUnfinished = (run: PipelineRun): boolean =>
-  isOpenRun(run) && run.mergedAt === undefined && run.prOnly !== true && run.stages.find(stage => stage.id === 'proof')?.status !== 'done'
+/** A run the engine still guards and ledgers: open, not merged and not a PR followed without a run, whatever its stages say. */
+const isLive = (run: PipelineRun): boolean => isOpenRun(run) && run.mergedAt === undefined && run.prOnly !== true
+
+/** A live run still being driven: its proof not done. */
+const isUnfinished = (run: PipelineRun): boolean => isLive(run) && run.stages.find(stage => stage.id === 'proof')?.status !== 'done'
 
 async function startAnswer(
   $: EngineInterface,
@@ -1050,9 +1085,12 @@ async function startAnswer(
   await update($, selectedKey, () => key)
   await update($, openStage, () => null)
   if (run.prUrl !== before?.prUrl) await schedulePrRefresh($, key, 2_000)
+  const moves = isTrunk(run.branch)
+    ? ' The run follows the ticket branch once it is created from here, and its key changes with it: read the key from "status" after branching before handing it to a subagent.'
+    : ''
   return {
     result: `Pipeline run opened for ${key}${run.ticket ? ` (${run.ticket})` : ''}. ` +
-      `Run key: ${key} — pass it as "branch" from any other session, worktree or subagent.`,
+      `Run key: ${key} — pass it as "branch" from any other session, worktree or subagent.${moves}`,
   }
 }
 
@@ -1169,52 +1207,101 @@ export async function afterBash($: EngineInterface, command: string, stdout: str
   await schedulePrRefresh($, resolved.key, 3_000)
 }
 
-type PushTarget = { dir: string; branch: string; key: string; run: PipelineRun }
+type PushTarget = { dir: string; branch: string; key: string; run: PipelineRun; chained: boolean }
 
-/** The session's one unfinished run, for a push whose checkout has no branch to name its run; null unless there is exactly one. */
+/** The session's one live run, for a push whose checkout has no branch to name its run; null unless there is exactly one. */
 async function sessionPushTarget($: EngineInterface): Promise<PushTarget | null> {
   const scope = await sessionScope($)
-  const mine = Object.values(await read($, runs)).filter(run => isSessionKey(run.key, scope) && isUnfinished(run))
+  const mine = Object.values(await read($, runs)).filter(run => isSessionKey(run.key, scope) && isLive(run))
   const run = mine.length === 1 ? mine[0] : undefined
   if (run === undefined) return null
-  return { dir: await runCheckout($, run), branch: run.branch, key: run.key, run }
+  return { dir: await runCheckout($, run), branch: run.branch, key: run.key, run, chained: false }
 }
 
-/** The unfinished run each `git push` in the command pushes from, in order; pushes from no run's checkout are left out. */
+/** The live run each `git push` in the command pushes from, in order; pushes from no run's checkout are left out. */
 async function pushTargets($: EngineInterface, command: string): Promise<PushTarget[]> {
-  const home = await $.env.get('HOME').catch(() => undefined)
-  const dirs = pushDirs(command, await $.session.cwd(), home)
-  if (dirs.length === 0) return []
+  const found = pushes(command, await $.session.cwd(), await homeOf($))
+  if (found.length === 0) return []
   await followStoreOnce($)
   const targets: PushTarget[] = []
-  for (const dir of dirs) {
+  for (const { dir, chained } of found) {
     const branch = dir === null ? null : await currentBranch($, dir)
     if (dir === null || branch === null) {
       const fallback = await sessionPushTarget($)
-      if (fallback !== null) targets.push(fallback)
+      if (fallback !== null) targets.push({ ...fallback, chained })
       continue
     }
-    if (!Object.values(await read($, runs)).some(run => run.branch === branch && isUnfinished(run))) continue
+    if (!Object.values(await read($, runs)).some(run => run.branch === branch && isLive(run))) continue
     const repo = await repoFor($, dir)
     const key = await runKeyOf($, repo?.slug ?? null, branch)
     const run = (await read($, runs))[key]
-    if (run !== undefined && isUnfinished(run)) targets.push({ dir, branch, key, run })
+    if (run !== undefined && isLive(run)) targets.push({ dir, branch, key, run, chained })
   }
   return targets
 }
 
-/** Ledgers each `git push` in a command that ran and succeeded from the checkout of an unfinished run. */
-export async function ledgerPush($: EngineInterface, command: string): Promise<void> {
-  for (const { dir, branch, run } of await pushTargets($, command)) await appendLedger($, run, { event: 'push', dir, branch })
+const READY_REMOVED = 'Ready label removed: pushed after the proof'
+
+/** Takes the ready label off and puts the review label on, as `labels` review would for those two; the change made, or why not. */
+async function unreadyLabels($: EngineInterface, key: string, run: PipelineRun): Promise<{ added: string[]; removed: string[] } | { error: string }> {
+  const ref = prRefOf(run)
+  if (ref === null) return { error: 'the run has no PR' }
+  if (run.labels === undefined) return { error: 'the run has no profile labels' }
+  const onPr = freshSnapshot(await refreshPr($, key, { fresh: true, reason: 'tool' }))?.labels ?? null
+  if (onPr === null) return { error: 'the PR labels could not be read' }
+  const removed = labelsOnPr([run.labels.readyToMerge], onPr) ?? []
+  const added = missingLabels([run.labels.stateReview], onPr)
+  const failed = await editLabels($, ref, run.cwd, added, removed)
+  return failed === null ? { added, removed } : { error: failed }
+}
+
+/** After a push from a run labelled ready, takes the label back off once the checkout's HEAD is not the commit it was given for. */
+async function unreadyAfterPush($: EngineInterface, { dir, key }: PushTarget): Promise<void> {
+  const run = (await read($, runs))[key]
+  if (run?.readyHead === undefined) return
+  const head = await git($, ['rev-parse', 'HEAD'], dir)
+  const sha = head.ok ? head.stdout.trim() : ''
+  if (!SHA.test(sha) || sha === run.readyHead) return
+  const current = (await read($, runs))[key]
+  if (current === undefined || !isLive(current)) return
+  const swapped = await unreadyLabels($, key, current)
+  if ('error' in swapped) {
+    await changeRun($, key, existing => withFlagOnce(existing, `Ready label not removed: ${swapped.error}`))
+    return
+  }
+  let isCleared = false
+  const saved = await changeRun($, key, existing => {
+    if (existing.readyHead === undefined) return existing
+    isCleared = true
+    const { readyHead: _readyHead, ...rest } = existing
+    return withStage(rest, currentStageId(rest) ?? 'proof', stage => ({ ...stage, flags: [...stage.flags, READY_REMOVED] }))
+  })
+  if (isCleared) await appendLedger($, saved, { event: 'labels', state: 'review', ...swapped, auto: true })
+}
+
+/** Ledgers each `git push` in a command that ran and succeeded from the checkout of a live run, then, off the Bash call's path, unreadies it. */
+export async function afterPush($: EngineInterface, command: string): Promise<void> {
+  const targets = await pushTargets($, command)
+  for (const { dir, branch, run } of targets) await appendLedger($, run, { event: 'push', dir, branch })
+  void (async () => {
+    for (const target of targets) await unreadyAfterPush($, target).catch(() => undefined)
+  })()
 }
 
 export type FinishedAgent = { agentId: string; durationMs: number; usage?: TurnUsage }
 
-/** Ledgers a finished subagent turn on the session's most recently updated unfinished run: its tokens, time and the engine's cost estimate. */
+const usageTokens = (usage: TurnUsage | undefined): Record<string, number> => ({
+  inputTokens: usage?.input_tokens ?? 0,
+  outputTokens: usage?.output_tokens ?? 0,
+  cacheReadTokens: usage?.cache_read_input_tokens ?? 0,
+  cacheCreationTokens: usage?.cache_creation_input_tokens ?? 0,
+})
+
+/** Ledgers a finished subagent turn on the session's most recently updated live run: its tokens, time and the engine's cost estimate. */
 export async function ledgerAgent($: EngineInterface, finished: FinishedAgent): Promise<void> {
   const scope = await sessionScope($)
   const run = Object.values(await read($, runs))
-    .filter(candidate => isSessionKey(candidate.key, scope) && isUnfinished(candidate))
+    .filter(candidate => isSessionKey(candidate.key, scope) && isLive(candidate))
     .sort((a, b) => b.updatedAt - a.updatedAt)[0]
   if (run === undefined || run.criteriaDir === undefined) return
   const info = (await $.agent.list().catch(() => [])).find(agent => agent.id === finished.agentId)
@@ -1226,12 +1313,19 @@ export async function ledgerAgent($: EngineInterface, finished: FinishedAgent): 
     ...(info !== undefined ? { type: info.type, description: info.description } : {}),
     ...(model !== undefined ? { model } : {}),
     durationMs: finished.durationMs,
-    inputTokens: usage?.input_tokens ?? 0,
-    outputTokens: usage?.output_tokens ?? 0,
-    cacheReadTokens: usage?.cache_read_input_tokens ?? 0,
-    cacheCreationTokens: usage?.cache_creation_input_tokens ?? 0,
+    ...usageTokens(usage),
     ...(info?.cost !== undefined ? { estimatedCostUsd: info.cost.usd } : {}),
   })
+}
+
+export type ConductorTurn = { durationMs: number; usage?: TurnUsage }
+
+/** Ledgers a main-loop turn on the session's one unfinished run: its time and tokens; nothing when the session has none or several. */
+export async function ledgerConductor($: EngineInterface, turn: ConductorTurn): Promise<void> {
+  const scope = await sessionScope($)
+  const mine = Object.values(await read($, runs)).filter(run => isSessionKey(run.key, scope) && isUnfinished(run))
+  if (mine.length !== 1) return
+  await appendLedger($, mine[0], { event: 'conductor', durationMs: turn.durationMs, ...usageTokens(turn.usage) })
 }
 
 const GUARD_WAYS = 'take the change out of the branch, or, when the ticket asks for it, call the pipeline tool with { action: "guard-allow", paths, reason }.'
@@ -1252,9 +1346,13 @@ async function pushRefusal($: EngineInterface, { dir, branch, key, run }: PushTa
   return `pr-pipeline: push refused: ${branch} changes guarded files the run did not start with: ${blocked.join(', ')}. To push, ${GUARD_WAYS}`
 }
 
-/** Why a command must not run: the first of its pushes from an unfinished run's checkout that the guard refuses; null to let it run. */
+const CHAINED_PUSH = 'pr-pipeline: run "git push" in its own Bash call: the guard reads the branch before the command runs, so what the earlier commands in this line commit is not checked.'
+
+/** Why a command must not run: a push from a live run's checkout chained after another command, else the first push the guard refuses; null to let it run. */
 export async function pushGuardRefusal($: EngineInterface, command: string): Promise<string | null> {
-  for (const target of await pushTargets($, command)) {
+  const targets = await pushTargets($, command)
+  if (targets.some(target => target.chained)) return CHAINED_PUSH
+  for (const target of targets) {
     const refusal = await pushRefusal($, target)
     if (refusal !== null) return refusal
   }
@@ -1289,12 +1387,12 @@ export const TOOL_DESCRIPTION =
   'A tracked profile file the branch changes is read from baseRef (fromBase), one the branch adds is ignored; changedGuarded lists the rule-setting or secret-shaped files ' +
   'the branch changes, untracked ones included, newGuarded those not there at a profile call before implement started (all of them when there was none). ' +
   'Every git push in a Bash command (git -C <dir> push, cd <dir> && git push, wrappers and env prefixes too; never quoted text or heredoc bodies) from the checkout of a run\'s branch ' +
-  'is refused while newGuarded holds a path not allowed, or the guard is unknown; a push from no branch is checked against the session\'s one unfinished run. ' +
+  'is refused while newGuarded holds a path not allowed, or the guard is unknown, until the run is closed or merged; a push from no branch is checked against the session\'s one live run; a push from a live run\'s checkout chained after another command in the same line (other than cd/pushd) is refused outright: run it in its own Bash call. ' +
   'action "guard-allow" (paths, reason, both required) lets those paths through and flags the run; paths ["*"] allows an unknown guard: { allowed }. ' +
-  'action "ci-fix" (check, compared trimmed and case-insensitively) counts a fix push for a failing check before it is made: { check, pushes, left }; the fourth is refused and flags the run. ' +
+  'action "ci-fix" (check, normalised: trimmed, lower-cased, inner spaces collapsed) counts a fix push for a failing check before it is made: { check (normalised), pushes, left }; the fourth is refused and flags the run. ' +
   '"save": true writes a discovered profile as .pr-pipeline.json (left untracked), refused when a profile file exists. ' +
   'A review, acceptance or proof set to done records the commit it judged: "sha", else the PR head, else HEAD. ' +
-  'action "close" closes the run. action "status" returns the run with each stage cut to status, verdict, flags and counts; "detail": "full" returns it whole. ' +
+  'action "close" closes the run. action "status" returns the run with each stage cut to status, verdict, flags and counts, plus "stale" when commits landed after the AI review; "detail": "full" returns it whole. ' +
   'Only "start" creates a run; a PR followed without one (prOnly) takes "status", "pr", "pr-reply", "pr-resolve" and "close" until "start" turns it into a run. ' +
   'Every other action needs a run, and "proof" cannot be done while another stage is pending or running. ' +
   'A "stage" call also takes "criteria" [{criterion, met, evidence?}] and "links" [{label, href}], applied as that many criterion and link calls. ' +
@@ -1307,11 +1405,11 @@ export const TOOL_DESCRIPTION =
   'an AI review already posted for the PR head is reused (reused: true), never posted twice; it is refused when three AI reviews are already on the PR, or the reviews cannot be listed, unless "override" is true: ' +
   '{ url, event, comments, linked, refused, downgraded?, reused?, labels, round, stage, strip }. ' +
   'action "pr-create" (title, type bug|feature, bodyFile? in <criteriaDir>, default pr-body.md, draft?) opens the run\'s PR on its base after the push, adds the type and review labels (a failure flags stage pr), never reviewers: { url, number, labels }. ' +
-  'action "labels" (state review|verified|ready|needsWork) sets that state label and removes the others the PR carries (case-insensitive; none when its labels are unknown, labelsUnknown); a null profile label is skipped; ' +
-  'ready needs low risk, every criterion yes, an lgtm review-post of the current PR head, verify done or skipped, and acceptance skipped or done with criteria: { added, removed, labelsUnknown?, skipped? }. ' +
-  'action "comment" (target pr|issue, file in <criteriaDir>, stage?, label?, attach? paths in <criteriaDir>, attached relative to the file\'s directory) posts the file and links it on the stage; issue is for a github tracker only: { url, attachSkipped? }. ' +
+  'action "labels" (state review|verified|ready|needsWork) sets that state label and removes the others the PR carries (case-insensitive; none when its labels are unknown, labelsUnknown); added lists only labels the PR lacked; a null profile label is skipped; ' +
+  'ready needs low risk, every criterion yes, an lgtm review-post of the current PR head, verify done or skipped, acceptance skipped or done with criteria, and no stage flag starting Guarded change allowed, Guarded paths not checked or CI fix cap reached; a later push of another commit swaps ready back to review and flags the run: { added, removed, labelsUnknown?, skipped? }. ' +
+  'action "comment" (target pr|issue, file in <criteriaDir>, stage?, label?, attach? paths in <criteriaDir>, attached relative to the file\'s directory; ~/ is home) posts the file and links it on the stage; issue is for a github tracker only: { url, attached?, attachSkipped? }. ' +
   'action "sync" merges origin/<base> into the run\'s clean checkout, never pushing or aborting; a merge already in progress answers merging: { synced, head?, behindBy?, upToDate?, merging?, conflicts? }. ' +
-  'action "ledger" summarizes <criteriaDir>/ledger.jsonl: stage times and attempts, distinct agents, turns and tokens, pushes, reviews, outside findings; "detail": "full" adds its path. ' +
+  'action "ledger" summarizes <criteriaDir>/ledger.jsonl: stage times and attempts, distinct agents, turns and tokens, the conductor\'s turns and tokens, pushes, reviews, comments, label states, outside findings; "detail": "full" adds its path. ' +
   'A title, body, reply, comment or review that mentions an @login or @org/team outside backticks is refused.'
 
 export const INPUT_SCHEMA = {
@@ -1377,14 +1475,14 @@ export const INPUT_SCHEMA = {
     override: { type: 'boolean', description: 'review-post: post past the three-review round cap, or when the reviews cannot be listed' },
     paths: { type: 'array', items: { type: 'string' }, description: 'guard-allow: guarded paths to let through; ["*"] allows an unknown guard' },
     reason: { type: 'string', description: 'guard-allow: why the change is allowed' },
-    check: { type: 'string', description: 'ci-fix: the failing check a fix push is for; counted trimmed and case-insensitively' },
+    check: { type: 'string', description: 'ci-fix: the failing check a fix push is for; trimmed, lower-cased and inner spaces collapsed' },
     type: { type: 'string', enum: [...PR_TYPES], description: 'pr-create: picks the type label' },
-    bodyFile: { type: 'string', description: 'pr-create: the body file inside the criteria dir; defaults to pr-body.md' },
+    bodyFile: { type: 'string', description: 'pr-create: the body file inside the criteria dir (~/ is home); defaults to pr-body.md' },
     draft: { type: 'boolean', description: 'pr-create: open the PR as a draft' },
     state: { type: 'string', enum: Object.keys(STATE_LABELS), description: 'labels: the state label to set' },
     target: { type: 'string', enum: [...COMMENT_TARGETS], description: 'comment: the run\'s PR or its GitHub issue' },
-    file: { type: 'string', description: 'comment: the body file inside the criteria dir' },
-    attach: { type: 'array', items: { type: 'string' }, description: 'comment: files inside the criteria dir to attach' },
+    file: { type: 'string', description: 'comment: the body file inside the criteria dir (~/ is home)' },
+    attach: { type: 'array', items: { type: 'string' }, description: 'comment: files inside the criteria dir to attach; the answer\'s attached lists them once uploaded' },
     set: {
       type: 'object',
       description: 'settings: fields to write',

@@ -5,7 +5,7 @@ Scaffolding for three end-to-end runs of `pr-pipeline:run`. Each directory holds
 Every grader reads the `mcp__pr-pipeline__pipeline` calls in order. Shared assertions, checked in every eval:
 
 - Every routed stage's `running` call (2, 4, 7, 8, and 6 when it runs) carries `backend`, `model` and `effort`; stages this session runs itself may omit them.
-- Every brief to a linked session or subagent includes the run key `start` returned, and its tool calls pass that key as `branch`.
+- Every brief to a linked session or subagent includes the run key as `status` returns it after branching (a run started on the base takes the ticket branch's key), and its tool calls pass that key as `branch`.
 - Stage 1 resolves the repo profile through `{ action: "profile" }`; the run's `criteriaDir` in `{ action: "status" }` is an absolute path and every file the run writes under `<criteriaDir>` lands there.
 - Stage `review` is opened by the review skill's `running` call and closed only by `review-post`, once per review (a delta review is a new attempt); no `stage` call sets a status on `review` after `review-post`, and the conductor makes none of its own.
 - The `review` stage's closing summary is `lgtm · <score>/5` or `changes requested · <score>/5`, with ` · <n> held` when findings were held, and its `confidence` is the reviewer's `confidence`. The posted body's first line carries the same score.
