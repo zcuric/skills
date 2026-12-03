@@ -40,17 +40,17 @@ flowchart LR
     S3 --> S4["4 AI review"]
     S3 --> S6["6 E2E verify"]
     S4 --> S5["5 Address"]
-    S5 -.->|e2e fixes after review fixes| S6
+    S5 -.-> S6
     S5 --> S7["7 Acceptance"]
     S6 --> S7
     S5 --> S8["8 Merge risk"]
     S6 --> S8
-    S7 -.->|a gap goes back once| S2
+    S7 -.-> S2
     S7 --> S9["9 Final proof"]
     S8 --> S9
 ```
 
-The AI review and the e2e run start together on the same commit. Address follows the review. Acceptance and merge risk run side by side, and the proof comes last.
+The AI review and the e2e run start together on the same commit. Address follows the review. Acceptance and merge risk run side by side, and the proof comes last. The dotted lines are the two ways back: defects the e2e run found are fixed after the review fixes, and a gap found at acceptance goes back to implementation once.
 
 | # | Stage | What it produces |
 | --- | --- | --- |
